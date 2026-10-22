@@ -361,6 +361,7 @@ const DECLARED_KINDS: ResourceKind[] = [
       share('cpu', 'CPU %'),
       MEMORY,
       share('memory', 'MEM %'),
+      { key: 'ip', label: 'IP', secondary: true },
       { key: 'node', label: 'Node', secondary: true },
       AGE
     ]
@@ -1205,6 +1206,7 @@ function buildPod(pod: k.KubeObject): Built {
       status: reason,
       ready: `${ready}/${statuses.length}`,
       restarts: String(restarts),
+      ip: pod.status?.podIP ?? '',
       node: pod.spec?.nodeName ?? ''
     }
   };
