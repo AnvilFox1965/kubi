@@ -8628,9 +8628,17 @@
 
     // Ctrl/Cmd+F takes over from the webview's own find widget: within a table
     // view the filter is the more useful search, and it narrows the rows rather
-    // than just highlighting the ones already rendered.
+    // than just highlighting the ones already rendered. With the details panel
+    // open the key is left to the find widget, to search the panel's text —
+    // except on a pod's logs, whose own filter does the narrowing there. Taking
+    // it means stopping it too: the webview host forwards every key that
+    // reaches the window to the workbench, which would open the widget anyway.
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'f' || e.key === 'F')) {
-      if (focusSearch()) e.preventDefault();
+      const logFilter = logView && logView.filterInput.isConnected;
+      if ((!state.selected || logFilter) && focusSearch()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
       return;
     }
 

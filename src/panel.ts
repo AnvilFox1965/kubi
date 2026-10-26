@@ -349,6 +349,7 @@ export class DashboardPanel {
       dashboardColumn(),
       {
         enableScripts: true,
+        enableFindWidget: true,
         retainContextWhenHidden: true,
         localResourceRoots: resourceRoots(context.extensionUri)
       }
