@@ -4,6 +4,27 @@ All notable changes to Kubi are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] — 2026-10-26
+
+### Added
+
+- Add an IP column to the Pods table, from the pod's status.podIP as kubectl get pods -o wide shows it.
+- Add a Filter submenu to the row menu: Only or Exclude the row's namespace, status, a pod's node and the right-clicked column. Only namespace and status set their pickers; the rest become query terms, using field:=value, which now matches a whole value as text too.
+- Add event notifications: warning events are polled in the background and raised on every page through a toolbar bell with an unread count, its list, and occasional toasts; issues marked read stay quiet until they recur after an hour of silence, and reasons can be muted per cluster. The Overview now reads the same store and shows read state.
+- Add label columns: show any label as a table column under a name of your choosing, such as node.kubernetes.io/instance-type as SKU on Nodes.
+
+### Changed
+
+- Ctrl/Cmd+F with the details panel open opens VS Code's find widget to search the panel's text, instead of focusing the table filter behind it. A pod's logs keep their own filter.
+- Replace the unhealthy pod list with one "N pods have problems" line that opens Pods filtered to Problems across all namespaces.
+- Make the sidebar's Kubi mark a status light: red when the last refresh failed, grey over stale content, and the hexagon turns slowly while a fetch (background polls included) is in flight. The hover animation and glow are gone.
+- Size the table header by kubi.rowHeight too, so it matches the rows in every setting rather than staying at the default height.
+- Update readme.
+
+### Removed
+
+- Remove the toolbar's Columns button: right-clicking a header opens the same column menu.
+
 ## [1.3.1] — 2026-10-08
 
 ### Added
