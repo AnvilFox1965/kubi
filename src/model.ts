@@ -195,12 +195,27 @@ export interface Row {
 export interface Owner {
   kind: string;
   name: string;
+  /**
+   * The owner's API group, carried only when its Kind is not one Kubi builds
+   * in: a custom resource, which only the cluster's own CRDs can name, and
+   * whose Kind two groups may share. Left off a built-in owner so a pod row,
+   * where every byte counts, stays as it was.
+   */
+  group?: string;
 }
 
-/** A reference to another object Kubi lists. */
+/**
+ * A reference to another object Kubi lists. Either `kind` names it, or — for a
+ * custom resource, whose kind id is only known from the cluster's CRDs —
+ * `apiKind` and `group` do, and the webview, which holds this cluster's
+ * kinds, resolves them.
+ */
 export interface Link {
   /** A kind id from `KINDS`, not the API's Kind: 'persistentvolumes'. */
-  kind: string;
+  kind?: string;
+  /** With `group`: the API Kind of a custom resource, 'Certificate'. */
+  apiKind?: string;
+  group?: string;
   name: string;
   /** Absent for a cluster-scoped kind. */
   namespace?: string;
@@ -217,7 +232,7 @@ export interface Link {
  * priorities, admission webhooks) have a section of their own, most of them
  * from the `policy` and admission APIs.
  */
-export type KindGroup = 'cluster' | 'workloads' | 'network' | 'config' | 'storage' | 'policy' | 'access';
+export type KindGroup = 'cluster' | 'workloads' | 'network' | 'config' | 'storage' | 'policy' | 'access' | 'custom';
 
 export const GROUPS: { id: KindGroup; label: string }[] = [
   { id: 'workloads', label: 'Workloads' },
@@ -226,7 +241,10 @@ export const GROUPS: { id: KindGroup; label: string }[] = [
   { id: 'config', label: 'Config' },
   { id: 'storage', label: 'Storage' },
   { id: 'policy', label: 'Policy' },
-  { id: 'access', label: 'Access' }
+  { id: 'access', label: 'Access' },
+  // Not declared below: built per cluster from its CRDs, by `customKinds`.
+  // The rail heads them by API group rather than by this label.
+  { id: 'custom', label: 'Custom resources' }
 ];
 
 /**
@@ -294,6 +312,35 @@ export interface ResourceKind {
    * workload's `kind/name` — the panel offers Port forward for these.
    */
   forwardable?: boolean;
+  /**
+   * Set on the kinds a cluster defines through its CRDs, which `customKinds`
+   * builds from them rather than being declared here. Their id is the CRD's
+   * own name, `<plural>.<group>`, which kubectl takes wherever it takes a
+   * resource type, and which no built-in id can be: none has a dot.
+   */
+  custom?: CustomSpec;
+}
+
+/** What a custom kind is read by; see `ResourceKind.custom`. */
+export interface CustomSpec {
+  /** The API group: `cert-manager.io`. The rail's subhead and Go to's hint. */
+  group: string;
+  /**
+   * The version listed, the one plain `kubectl get` would pick. The table asks
+   * for it by name, so the printer columns read the shape they were written
+   * for even when another version is the one stored.
+   */
+  version: string;
+  plural: string;
+  /** The CRD's printer columns, by the cell key each fills. */
+  printer: { key: string; jsonPath: string; type: string }[];
+  /** Where the scale subresource reads replicas, for Scale's prompt. */
+  replicasPath?: string;
+  /**
+   * The version has a status subresource, so a controller is expected to
+   * write one: an object without it has not been reconciled yet.
+   */
+  hasStatus: boolean;
 }
 
 const AGE: Column = { key: 'age', label: 'Age', numeric: true };
@@ -436,6 +483,25 @@ const DECLARED_KINDS: ResourceKind[] = [
     group: 'cluster',
     aliases: ['ns'],
     columns: [NAME, { key: 'status', label: 'Status' }, AGE]
+  },
+  {
+    id: 'customresourcedefinitions',
+    label: 'CustomResourceDefinitions',
+    short: 'CRD',
+    singular: 'CustomResourceDefinition',
+    namespaced: false,
+    icon: 'braces',
+    group: 'cluster',
+    aliases: ['crd', 'crds'],
+    columns: [
+      NAME,
+      { key: 'status', label: 'Status' },
+      { key: 'kind', label: 'Kind' },
+      { key: 'group', label: 'Group' },
+      { key: 'scope', label: 'Scope', secondary: true },
+      { key: 'versions', label: 'Versions', secondary: true },
+      AGE
+    ]
   },
   {
     id: 'deployments',
@@ -906,9 +972,19 @@ export function kindById(id: string): ResourceKind | undefined {
   return KINDS.find((kind) => kind.id === id);
 }
 
-export function toRow(kindId: string, object: k.KubeObject, refs: Refs = {}, labelKeys: string[] = []): Row {
+/**
+ * `kind` is needed only for a custom kind, which `KINDS` does not hold and
+ * whose printer columns its rows are read by; see `customKinds`.
+ */
+export function toRow(
+  kindId: string,
+  object: k.KubeObject,
+  refs: Refs = {},
+  labelKeys: string[] = [],
+  kind?: ResourceKind
+): Row {
   const base = { name: object.metadata.name, namespace: object.metadata.namespace };
-  const built = build(kindId, object, refs);
+  const built = build(kindId, object, refs, kind);
   const owner = ownerOf(object);
   const cells: Record<string, string> = {
     name: base.name,
@@ -983,12 +1059,54 @@ function logFields(kindId: string, object: k.KubeObject): Pick<Row, 'logContaine
 function ownerOf(object: k.KubeObject): Owner | undefined {
   const refs = object.metadata.ownerReferences ?? [];
   const ref = refs.find((r) => r.controller) ?? refs[0];
-  return ref?.kind && ref.name ? { kind: ref.kind, name: ref.name } : undefined;
+  if (!ref?.kind || !ref.name) return undefined;
+  const group = customGroup(ref.apiVersion);
+  return { kind: ref.kind, name: ref.name, ...(group ? { group } : {}) };
 }
 
 /** The kind id Kubi lists an API Kind under, if it lists it at all: 'StatefulSet' -> 'statefulsets'. */
 function kindIdOf(apiKind: string | undefined): string | undefined {
   return apiKind ? KINDS.find((kind) => kind.singular === apiKind)?.id : undefined;
+}
+
+/**
+ * The API groups Kubernetes itself serves. A type in any other group is a
+ * custom one — a CRD's, or an aggregated API's — that only the cluster can
+ * describe. Named in full rather than matched on `.k8s.io`: Gateway API and
+ * volume snapshots are CRDs in `*.k8s.io` groups.
+ */
+export const BUILT_IN_GROUPS = new Set([
+  '', 'apps', 'batch', 'autoscaling', 'policy',
+  'admissionregistration.k8s.io', 'apiextensions.k8s.io', 'apiregistration.k8s.io',
+  'authentication.k8s.io', 'authorization.k8s.io', 'certificates.k8s.io', 'coordination.k8s.io',
+  'discovery.k8s.io', 'events.k8s.io', 'flowcontrol.apiserver.k8s.io', 'internal.apiserver.k8s.io',
+  'networking.k8s.io', 'node.k8s.io', 'rbac.authorization.k8s.io', 'resource.k8s.io',
+  'scheduling.k8s.io', 'storage.k8s.io', 'storagemigration.k8s.io',
+  // Aggregated rather than built in, but served by metrics-server and its
+  // kin, which Kubi already reads in its own way.
+  'metrics.k8s.io', 'custom.metrics.k8s.io', 'external.metrics.k8s.io'
+]);
+
+/** The group of an `apiVersion` such as `cert-manager.io/v1`, when it is not a built-in one. */
+function customGroup(apiVersion: string | undefined): string | undefined {
+  const slash = apiVersion?.indexOf('/') ?? -1;
+  const group = slash > 0 ? apiVersion!.slice(0, slash) : '';
+  return BUILT_IN_GROUPS.has(group) ? undefined : group;
+}
+
+/**
+ * A link to the object a reference names by `apiVersion` and Kind: a built-in
+ * kind's id, or for a custom resource its Kind and group, for the webview to
+ * resolve against the kinds this cluster defines. `namespace` is dropped for a
+ * built-in cluster-scoped kind; for a custom one the webview drops it.
+ */
+function refLink(apiVersion: string | undefined, apiKind: string | undefined, name: string | undefined, namespace?: string): Link | undefined {
+  if (!apiKind || !name) return undefined;
+  const group = customGroup(apiVersion);
+  if (group) return { apiKind, group, name, ...(namespace ? { namespace } : {}) };
+  const target = kindIdOf(apiKind);
+  if (!target) return undefined;
+  return { kind: target, name, ...(kindById(target)?.namespaced && namespace ? { namespace } : {}) };
 }
 
 function linksField(kindId: string, object: k.KubeObject): Pick<Row, 'links'> {
@@ -1037,14 +1155,15 @@ function linksOf(kindId: string, object: k.KubeObject): Link[] {
     }
     case 'events': {
       const involved = (object as any).involvedObject ?? (object as any).regarding ?? {};
-      const target = kindIdOf(involved.kind);
-      if (!target || !involved.name) return [];
-      const namespaced = kindById(target)?.namespaced;
-      return [{ kind: target, name: involved.name, ...(namespaced ? { namespace: involved.namespace ?? namespace } : {}) }];
+      const link = refLink(involved.apiVersion, involved.kind, involved.name, involved.namespace ?? namespace);
+      return link ? [link] : [];
     }
     case 'horizontalpodautoscalers': {
-      const target = kindIdOf(spec.scaleTargetRef?.kind);
-      return target && spec.scaleTargetRef.name ? [{ kind: target, name: spec.scaleTargetRef.name, namespace }] : [];
+      // Anything with a scale subresource can be a target, custom resources
+      // included: an Argo Rollout, a KEDA-free operator's own workload.
+      const ref = spec.scaleTargetRef ?? {};
+      const link = refLink(ref.apiVersion, ref.kind, ref.name, namespace);
+      return link ? [link] : [];
     }
     case 'persistentvolumeclaims':
       return spec.volumeName ? [{ kind: 'persistentvolumes', name: spec.volumeName }] : [];
@@ -1085,7 +1204,10 @@ interface Built {
   terminatingGrace?: number;
 }
 
-function build(kindId: string, object: k.KubeObject, refs: Refs): Built {
+function build(kindId: string, object: k.KubeObject, refs: Refs, kind?: ResourceKind): Built {
+  if (kind?.custom) {
+    return buildCustom(kind.custom, object);
+  }
   switch (kindId) {
     case 'pods':
       return buildPod(object);
@@ -1099,6 +1221,8 @@ function build(kindId: string, object: k.KubeObject, refs: Refs): Built {
       return buildEvent(object);
     case 'namespaces':
       return buildNamespace(object);
+    case 'customresourcedefinitions':
+      return buildCrd(object);
     case 'deployments':
       return buildDeployment(object);
     case 'statefulsets':
@@ -2127,6 +2251,460 @@ function buildBinding(binding: k.KubeObject, refs: Refs): Built {
 }
 
 /** A span in the same shape as an age: 2y271d, 5d, 3h, 12m, 45s. */
+/**
+ * A CustomResourceDefinition as `listCrds` hands it over: no schemas, which
+ * nothing here reads. A CRD being deleted waits on the finalizers of every
+ * object of its kind, which is the classic way one gets stuck, so that reads
+ * as a warning; one whose names were refused, or that is not yet serving, has
+ * no table to open.
+ */
+function buildCrd(crd: k.KubeObject): Built {
+  const spec = crd.spec ?? {};
+  const conditions: any[] = Array.isArray(crd.status?.conditions) ? crd.status.conditions : [];
+  const condition = (type: string) => conditions.find((c) => c?.type === type);
+  const served = servedVersions(spec.versions);
+  const cells = {
+    kind: String(spec.names?.kind ?? ''),
+    group: String(spec.group ?? ''),
+    scope: String(spec.scope ?? ''),
+    versions: served.map((v) => v.name).join(', ')
+  };
+  const named = (health: Health, status: string): Built => ({ health, status, cells: { status, ...cells } });
+  if (crd.metadata.deletionTimestamp) {
+    const terminating = condition('Terminating');
+    return terminating?.reason === 'InstanceDeletionFailed'
+      ? named('bad', 'InstanceDeletionFailed')
+      : named('warn', 'Terminating');
+  }
+  const names = condition('NamesAccepted');
+  if (names?.status === 'False') return named('bad', String(names.reason || 'NamesNotAccepted'));
+  const established = condition('Established');
+  if (established?.status === 'False') return named('bad', String(established.reason || 'NotEstablished'));
+  if (established && established.status !== 'True') return named('warn', 'Establishing');
+  if (!served.length) return named('muted', 'Not served');
+  return named('ok', 'Established');
+}
+
+/**
+ * A CRD's served versions, the one `kubectl get` picks first: Kubernetes
+ * orders versions GA before beta before alpha, then by number, highest first
+ * (v2, v1, v1beta2, v1beta1, v1alpha1), and anything not shaped like that
+ * last, alphabetically. Not the storage version: that is how the API server
+ * keeps the objects, which kubectl does not ask for.
+ */
+function servedVersions(versions: unknown): any[] {
+  const rank = (name: string): number[] => {
+    const match = /^v(\d+)(?:(alpha|beta)(\d+))?$/.exec(name);
+    if (!match) return [0, 0, 0];
+    return [match[2] === 'alpha' ? 1 : match[2] === 'beta' ? 2 : 3, Number(match[1]), Number(match[3] ?? 0)];
+  };
+  return (Array.isArray(versions) ? versions : [])
+    .filter((v) => v?.served && typeof v.name === 'string')
+    .sort((a, b) => {
+      const [x, y] = [rank(a.name), rank(b.name)];
+      return y[0] - x[0] || y[1] - x[1] || y[2] - x[2] || String(a.name).localeCompare(String(b.name));
+    });
+}
+
+/**
+ * Keys a printer column may not take. The first four are every table's; a
+ * `lastSeen` cell is redrawn as an age from the row's creation time, and the
+ * usage keys are filled in by metrics.ts, so a column keyed like those would
+ * show the wrong value.
+ */
+const RESERVED_KEYS = new Set(['name', 'namespace', 'status', 'age', 'lastSeen', 'cpu', 'memory', 'cpuPct', 'memPct']);
+
+/** Printer columns that repeat one every table already has. */
+const REPEATED_PATHS = new Set(['.metadata.name', '.metadata.namespace', '.metadata.creationTimestamp']);
+
+/**
+ * A printer column's cell key: its name in camelCase, which is also how the
+ * query box addresses it — "Last Scheduled" is `lastScheduled:<1h`. One that
+ * would clash with a reserved key or an earlier column gets a number.
+ */
+function columnKey(name: string, taken: Set<string>): string {
+  const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  let base = words
+    .map((word, i) => (i === 0 ? word.toLowerCase() : word[0].toUpperCase() + word.slice(1).toLowerCase()))
+    .join('') || 'column';
+  if (/^\d/.test(base)) base = `c${base}`;
+  let key = base;
+  for (let n = 2; RESERVED_KEYS.has(key) || taken.has(key); n++) key = `${base}${n}`;
+  taken.add(key);
+  return key;
+}
+
+/**
+ * A kind's label from its Kind and plural: the plural, cased like the Kind
+ * as far as the two agree, so `NetworkPolicy` and `networkpolicies` make
+ * NetworkPolicies, as the built-in labels read.
+ */
+function pluralLabel(kind: string, plural: string): string {
+  let i = 0;
+  while (i < kind.length && i < plural.length && kind[i].toLowerCase() === plural[i]) i++;
+  return i ? kind.slice(0, i) + plural.slice(i) : plural.charAt(0).toUpperCase() + plural.slice(1);
+}
+
+interface CustomSource {
+  group: string;
+  version: string;
+  plural: string;
+  kind: string;
+  namespaced: boolean;
+  shortNames?: unknown;
+  printerColumns?: unknown;
+  replicasPath?: string;
+  hasStatus: boolean;
+}
+
+function customKind(source: CustomSource): ResourceKind {
+  const taken = new Set<string>();
+  const printer: CustomSpec['printer'] = [];
+  const extra: Column[] = [];
+  let ownStatus = false;
+  for (const column of Array.isArray(source.printerColumns) ? source.printerColumns : []) {
+    const name = typeof column?.name === 'string' ? column.name.trim() : '';
+    const path = typeof column?.jsonPath === 'string' ? column.jsonPath.trim() : '';
+    if (!name || !path || REPEATED_PATHS.has(path)) continue;
+    const type = typeof column.type === 'string' ? column.type : 'string';
+    const key = columnKey(name, taken);
+    if (name.toLowerCase() === 'status') ownStatus = true;
+    printer.push({ key, jsonPath: path, type });
+    extra.push({
+      key,
+      label: name,
+      ...(['integer', 'number', 'date'].includes(type) ? { numeric: true } : {}),
+      // kubectl leaves these to `-o wide`.
+      ...(Number(column.priority) > 0 ? { secondary: true } : {})
+    });
+  }
+  // The pill is Kubi's own reading of the object's health. When the CRD has a
+  // column of its own named Status, the pill goes by Health instead, so the
+  // table does not carry two headers of one name meaning different things.
+  const status: Column = { key: 'status', label: ownStatus ? 'Health' : 'Status' };
+  const label = pluralLabel(source.kind, source.plural);
+  return {
+    id: `${source.plural}.${source.group}`,
+    label,
+    singular: source.kind,
+    namespaced: source.namespaced,
+    icon: 'puzzle',
+    group: 'custom',
+    aliases: Array.isArray(source.shortNames)
+      ? source.shortNames.filter((n): n is string => typeof n === 'string').map((n) => n.toLowerCase())
+      : [],
+    columns: [...(source.namespaced ? [NAMESPACE] : []), NAME, status, ...extra, AGE],
+    ...(source.replicasPath ? { scalable: true } : {}),
+    custom: {
+      group: source.group,
+      version: source.version,
+      plural: source.plural,
+      printer,
+      ...(source.replicasPath ? { replicasPath: source.replicasPath } : {}),
+      hasStatus: source.hasStatus
+    }
+  };
+}
+
+/** By API group, and within one by label, the order the rail lists them in. */
+function byGroupThenLabel(a: ResourceKind, b: ResourceKind): number {
+  return (a.custom?.group ?? '').localeCompare(b.custom?.group ?? '') || a.label.localeCompare(b.label);
+}
+
+/**
+ * The kinds a cluster defines through its CRDs, from what `listCrds` reads.
+ * Each lists the version plain `kubectl get` shows, with that version's
+ * printer columns: what `kubectl get` prints for it is what its table shows.
+ * A CRD that is not serving — still being established, or its names refused
+ * — has nothing to list and is left out.
+ */
+export function customKinds(crds: k.KubeObject[]): ResourceKind[] {
+  const kinds: ResourceKind[] = [];
+  for (const crd of crds) {
+    const spec = crd.spec ?? {};
+    const names = spec.names ?? {};
+    const established = (crd.status?.conditions ?? []).find((c: any) => c?.type === 'Established');
+    if (established && established.status !== 'True') continue;
+    const [version] = servedVersions(spec.versions);
+    if (!version || typeof spec.group !== 'string' || !spec.group || typeof names.plural !== 'string' || typeof names.kind !== 'string') {
+      continue;
+    }
+    const replicasPath = version.subresources?.scale?.specReplicasPath;
+    kinds.push(customKind({
+      group: spec.group,
+      version: version.name,
+      plural: names.plural,
+      kind: names.kind,
+      namespaced: spec.scope !== 'Cluster',
+      shortNames: names.shortNames,
+      printerColumns: version.additionalPrinterColumns,
+      replicasPath: typeof replicasPath === 'string' && replicasPath ? replicasPath : undefined,
+      hasStatus: Boolean(version.subresources?.status)
+    }));
+  }
+  return kinds.sort(byGroupThenLabel);
+}
+
+/**
+ * The same, from discovery, for someone who may list custom resources but
+ * not the CRDs behind them. Discovery names the types but not their printer
+ * columns, or whether they report a status, so these tables show what every
+ * table has; health is read off the objects just the same.
+ */
+export function discoveredKinds(resources: k.ApiResource[]): ResourceKind[] {
+  return resources
+    .filter((r) => r.group && !BUILT_IN_GROUPS.has(r.group) && r.version && r.verbs.includes('list'))
+    .map((r) => customKind({
+      group: r.group,
+      version: r.version,
+      plural: r.name,
+      kind: r.kind,
+      namespaced: r.namespaced,
+      shortNames: r.shortNames,
+      hasStatus: false
+    }))
+    .sort(byGroupThenLabel);
+}
+
+/**
+ * A custom resource's row: its printer columns, and a health read from the
+ * conventions controllers share, since nothing more specific is known about
+ * the kind. In order:
+ *
+ *  - Being deleted. An object that stays that way is waiting on a finalizer
+ *    its controller never clears.
+ *  - Suspended or paused on purpose (`spec.suspend`, `spec.paused`), grey.
+ *  - Conditions, as kstatus reads them — the convention Flux, Cluster API and
+ *    most operators follow. A positive condition (Ready, Available, Synced …)
+ *    that is False is a failure, softened to a warning while `Reconciling`
+ *    says the controller is still at it; `Stalled` is a failure whatever else
+ *    says; Unknown, or a status written for an older generation of the spec,
+ *    is in progress.
+ *  - A status word: Argo CD's `status.health.status`, else `status.phase` or
+ *    `status.state`, sorted by what it says.
+ *  - Nothing at all. A kind with a status subresource has a controller meant
+ *    to write one, so an object without it has not been reconciled yet;
+ *    without one there is nothing to judge, as with a ConfigMap.
+ */
+function buildCustom(spec: CustomSpec, object: k.KubeObject): Built {
+  const cells: Record<string, string> = {};
+  for (const column of spec.printer) {
+    cells[column.key] = printerCell(object, column.jsonPath, column.type);
+  }
+  const replicas = spec.replicasPath ? jsonPath(object, spec.replicasPath)[0] : undefined;
+  const health = customHealth(object, spec.hasStatus);
+  return {
+    ...health,
+    // The pill and the `status:` filter read the word from the cells, as on
+    // every other table.
+    cells: { status: health.status, ...cells },
+    ...(typeof replicas === 'number' ? { replicas } : {})
+  };
+}
+
+/** Conditions that say something is working when True. Ready first: when present it is the summary. */
+const POSITIVE_CONDITIONS = ['Ready', 'Available', 'Healthy', 'Synced', 'Programmed', 'Accepted', 'Valid', 'Established'];
+
+function customHealth(object: k.KubeObject, hasStatus: boolean): { health: Health; status: string } {
+  if (object.metadata.deletionTimestamp) return { health: 'warn', status: 'Terminating' };
+  if (object.spec?.suspend === true) return { health: 'muted', status: 'Suspended' };
+  if (object.spec?.paused === true) return { health: 'muted', status: 'Paused' };
+  const status = object.status && typeof object.status === 'object' ? object.status : undefined;
+  const conditions: any[] = Array.isArray(status?.conditions) ? status.conditions : [];
+  const condition = (type: string) => conditions.find((c) => c?.type === type);
+  const reason = (c: any, fallback: string) => String(c.reason || fallback);
+
+  const stalled = condition('Stalled');
+  if (stalled?.status === 'True') return { health: 'bad', status: reason(stalled, 'Stalled') };
+  const positive = POSITIVE_CONDITIONS.map(condition).filter(Boolean);
+  const reconciling = condition('Reconciling');
+  const busy = reconciling?.status === 'True';
+  const failing = positive.find((c) => c.status === 'False');
+  if (failing) return { health: busy ? 'warn' : 'bad', status: reason(failing, `Not ${failing.type}`) };
+  if (busy) return { health: 'warn', status: reason(reconciling, 'Reconciling') };
+  const unknown = positive.find((c) => c.status !== 'True');
+  if (unknown) return { health: 'warn', status: reason(unknown, 'Unknown') };
+  const observed = status?.observedGeneration;
+  const generation = object.metadata.generation;
+  if (typeof observed === 'number' && typeof generation === 'number' && observed < generation) {
+    return { health: 'warn', status: 'Progressing' };
+  }
+  if (positive.length) return { health: 'ok', status: positive[0].type };
+  const failed = conditions.find((c) => c?.status === 'True' && /(Failed|Failure|Degraded|Error)$/.test(String(c.type)));
+  if (failed) return { health: 'bad', status: reason(failed, failed.type) };
+
+  const word = [status?.health?.status, status?.phase, status?.state].find((w) => typeof w === 'string' && w.trim());
+  if (word) return { health: wordHealth(word), status: word.trim() };
+  if (hasStatus && (!status || !Object.keys(status).length)) return { health: 'warn', status: 'Pending' };
+  return { health: 'ok', status: 'Active' };
+}
+
+/**
+ * A phase or state word, sorted by what it says. Finished and deliberately
+ * stopped read grey, as a completed Job does; a word none of these know is
+ * taken at face value as a working state.
+ */
+function wordHealth(word: string): Health {
+  if (/fail|error|degraded|crash|unhealthy|invalid|rejected|lost|abort|missing|backoff/i.test(word)) return 'bad';
+  if (/pending|progress|provision|creating|updating|waiting|initializing|deleting|terminating|unknown|starting|reconciling|syncing|scaling|upgrading|installing|deploying|queued|scheduling/i.test(word)) {
+    return 'warn';
+  }
+  if (/succeeded|complete|finished|suspended|paused|inactive|disabled|stopped|done|skipped|archived/i.test(word)) return 'muted';
+  return 'ok';
+}
+
+/**
+ * One printer column's cell, as `kubectl get` prints it: the first value the
+ * path finds, since the API server's own table takes only that. A date is
+ * shown as how long ago it was; an object or a list, as JSON.
+ */
+function printerCell(object: k.KubeObject, path: string, type: string): string {
+  const value = jsonPath(object, path)[0];
+  if (value === undefined || value === null) return '';
+  if (type === 'date') return typeof value === 'string' ? age(value) : '';
+  return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+type PathStep =
+  | { type: 'key'; key: string }
+  | { type: 'index'; index: number }
+  | { type: 'all' }
+  | { type: 'filter'; path: PathStep[]; op?: string; value?: unknown };
+
+/**
+ * The values a JSONPath finds in `root`, in the subset CRD printer columns
+ * are written in — the same one kubectl's `-o jsonpath` reads:
+ * `.status.replicas`, `.spec.labels.app\.kubernetes\.io/name`,
+ * `['key']`, `[0]`, `[*]` and filters like
+ * `.status.conditions[?(@.type=="Ready")].status`. A path outside it finds
+ * nothing rather than throwing: an empty cell, not a broken table.
+ */
+export function jsonPath(root: unknown, expression: string): unknown[] {
+  const steps = parsePath(expression);
+  return steps ? evaluatePath(root, steps) : [];
+}
+
+function evaluatePath(root: unknown, steps: PathStep[]): unknown[] {
+  let current: unknown[] = [root];
+  for (const step of steps) {
+    const next: unknown[] = [];
+    for (const value of current) {
+      if (value === null || typeof value !== 'object') continue;
+      if (step.type === 'key') {
+        if (!Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, step.key)) {
+          next.push((value as Record<string, unknown>)[step.key]);
+        }
+      } else if (step.type === 'index') {
+        if (Array.isArray(value)) {
+          const at = step.index < 0 ? value.length + step.index : step.index;
+          if (at >= 0 && at < value.length) next.push(value[at]);
+        }
+      } else if (step.type === 'all') {
+        next.push(...(Array.isArray(value) ? value : Object.values(value)));
+      } else if (Array.isArray(value)) {
+        next.push(...value.filter((item) => filterMatches(item, step)));
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+function filterMatches(item: unknown, filter: Extract<PathStep, { type: 'filter' }>): boolean {
+  const found = evaluatePath(item, filter.path);
+  if (!filter.op) return found.length > 0 && found[0] !== false && found[0] !== null;
+  if (!found.length) return filter.op === '!=';
+  const [a, b] = [found[0], filter.value];
+  if (filter.op === '==') return typeof a === 'number' && typeof b === 'number' ? a === b : String(a) === String(b);
+  if (filter.op === '!=') return typeof a === 'number' && typeof b === 'number' ? a !== b : String(a) !== String(b);
+  if (typeof a !== 'number' || typeof b !== 'number') return false;
+  switch (filter.op) {
+    case '<': return a < b;
+    case '<=': return a <= b;
+    case '>': return a > b;
+    case '>=': return a >= b;
+    default: return false;
+  }
+}
+
+/** The index of the `]` closing the `[` at `start`, past any quoted text or parentheses. */
+function closingBracket(text: string, start: number): number {
+  let quote = '';
+  let depth = 0;
+  for (let i = start + 1; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === '\\') i++;
+      else if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (c === ']' && depth === 0) return i;
+  }
+  return -1;
+}
+
+function parsePath(expression: string): PathStep[] | undefined {
+  let text = expression.trim();
+  if (text.startsWith('{') && text.endsWith('}')) text = text.slice(1, -1).trim();
+  if (text.startsWith('$') || text.startsWith('@')) text = text.slice(1);
+  if (text && !text.startsWith('.') && !text.startsWith('[')) text = `.${text}`;
+  const steps: PathStep[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '.') {
+      i++;
+      // Recursive descent, `..name`, is past what printer columns use.
+      if (text[i] === '.') return undefined;
+      let key = '';
+      while (i < text.length && text[i] !== '.' && text[i] !== '[') {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          key += text[i + 1];
+          i += 2;
+        } else {
+          key += text[i++];
+        }
+      }
+      if (key === '*') steps.push({ type: 'all' });
+      else if (key) steps.push({ type: 'key', key });
+    } else if (text[i] === '[') {
+      const end = closingBracket(text, i);
+      if (end < 0) return undefined;
+      const inner = text.slice(i + 1, end).trim();
+      i = end + 1;
+      if (inner === '*') steps.push({ type: 'all' });
+      else if (/^-?\d+$/.test(inner)) steps.push({ type: 'index', index: Number(inner) });
+      else if (/^(['"]).*\1$/.test(inner)) steps.push({ type: 'key', key: inner.slice(1, -1) });
+      else if (inner.startsWith('?(') && inner.endsWith(')')) {
+        const filter = parseFilter(inner.slice(2, -1).trim());
+        if (!filter) return undefined;
+        steps.push(filter);
+      } else {
+        return undefined;
+      }
+    } else {
+      return undefined;
+    }
+  }
+  return steps;
+}
+
+/** `@.type=="Ready"`, `@.port>80`, or a bare `@.name` asking that it be there. */
+function parseFilter(text: string): Extract<PathStep, { type: 'filter' }> | undefined {
+  const match = /^@((?:\.[^=!<>\s\[]+|\[[^\]]*\])*)\s*(?:(==|!=|<=|>=|<|>)\s*(.+))?$/.exec(text);
+  if (!match) return undefined;
+  const path = parsePath(match[1] || '');
+  if (!path) return undefined;
+  if (!match[2]) return { type: 'filter', path };
+  const literal = match[3].trim();
+  let value: unknown;
+  if (/^(['"]).*\1$/.test(literal)) value = literal.slice(1, -1);
+  else if (literal === 'true' || literal === 'false') value = literal === 'true';
+  else if (literal !== '' && !Number.isNaN(Number(literal))) value = Number(literal);
+  else return undefined;
+  return { type: 'filter', path, op: match[2], value };
+}
+
 function humanDuration(seconds: number): string {
   const days = Math.floor(seconds / 86400);
   if (days >= 365) {

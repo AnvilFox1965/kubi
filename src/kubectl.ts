@@ -126,7 +126,8 @@ export interface KubeObject {
     deletionGracePeriodSeconds?: number;
     labels?: Record<string, string>;
     annotations?: Record<string, string>;
-    ownerReferences?: { kind?: string; name?: string; controller?: boolean }[];
+    ownerReferences?: { apiVersion?: string; kind?: string; name?: string; controller?: boolean }[];
+    generation?: number;
   };
   // Shapes differ per kind; model.ts reads these defensively.
   spec?: any;
@@ -315,6 +316,126 @@ export async function list(
   }
   const response = await runJson<ListResponse<KubeObject>>(args, context, signal);
   return response.items ?? [];
+}
+
+/**
+ * What `listCrds` asks kubectl to print: a `C` line per CRD, then a `V` line
+ * per version. Maps and arrays come out as compact JSON, with any tab or
+ * newline inside a string escaped, so splitting on literal tabs and newlines
+ * is safe, and a missing field prints as nothing.
+ */
+const CRD_TEMPLATE = [
+  '{range .items[*]}',
+  'C{"\\t"}{.metadata.name}{"\\t"}{.metadata.uid}{"\\t"}{.metadata.creationTimestamp}{"\\t"}{.metadata.deletionTimestamp}',
+  '{"\\t"}{.metadata.labels}{"\\t"}{.spec.group}{"\\t"}{.spec.scope}{"\\t"}{.spec.names}{"\\t"}{.status.conditions}{"\\n"}',
+  '{range .spec.versions[*]}',
+  'V{"\\t"}{.name}{"\\t"}{.served}{"\\t"}{.storage}{"\\t"}{.additionalPrinterColumns}{"\\t"}{.subresources}{"\\n"}',
+  '{end}{end}'
+].join('');
+
+function parseJson(text: string | undefined): any {
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The cluster's CustomResourceDefinitions, without their schemas: what the
+ * CRD table shows and what custom kinds are built from. Each comes back in
+ * the CRD's own shape — metadata, `spec.group/scope/names/versions`,
+ * `status.conditions` — so both read it like any other object.
+ *
+ * Projected by kubectl rather than fetched with `-o json`. The schemas are
+ * nearly all of a CRD's bytes, and a cluster with a few big operators holds
+ * hundreds of megabytes of them, past `run`'s output buffer; this way only a
+ * few hundred bytes per CRD reach the extension. The listing itself still
+ * moves every schema, so it is given longer than an ordinary list.
+ */
+export async function listCrds(context: string, signal?: AbortSignal): Promise<KubeObject[]> {
+  const raw = await run(['get', 'customresourcedefinitions', '-o', `jsonpath=${CRD_TEMPLATE}`], context, 60000, signal);
+  const crds: KubeObject[] = [];
+  for (const line of raw.split('\n')) {
+    const fields = line.split('\t');
+    if (fields[0] === 'C' && fields[1]) {
+      const [, name, uid, created, deleted, labels, group, scope, names, conditions] = fields;
+      crds.push({
+        apiVersion: 'apiextensions.k8s.io/v1',
+        kind: 'CustomResourceDefinition',
+        metadata: {
+          name,
+          ...(uid ? { uid } : {}),
+          ...(created ? { creationTimestamp: created } : {}),
+          ...(deleted ? { deletionTimestamp: deleted } : {}),
+          ...(parseJson(labels) ? { labels: parseJson(labels) } : {})
+        },
+        spec: { group, scope, names: parseJson(names) ?? {}, versions: [] },
+        status: { conditions: parseJson(conditions) ?? [] }
+      });
+    } else if (fields[0] === 'V' && crds.length) {
+      const [, name, served, storage, columns, subresources] = fields;
+      crds[crds.length - 1].spec.versions.push({
+        name,
+        served: served === 'true',
+        storage: storage === 'true',
+        additionalPrinterColumns: parseJson(columns) ?? [],
+        subresources: parseJson(subresources) ?? {}
+      });
+    }
+  }
+  return crds;
+}
+
+/** One resource type the API server serves, from discovery. */
+export interface ApiResource {
+  /** The plural, as in `kubectl get <name>`. */
+  name: string;
+  singularName?: string;
+  namespaced: boolean;
+  /** Empty for the core group. */
+  group: string;
+  /** The version kubectl prefers for it. */
+  version: string;
+  kind: string;
+  verbs: string[];
+  shortNames?: string[];
+}
+
+/**
+ * Every listable resource type the server serves, from discovery. The
+ * fallback for someone who may not list CustomResourceDefinitions, which is
+ * cluster-scoped — common for an account bound to its own namespaces — but
+ * can still discover and list the custom resources in them. Discovery is open
+ * to every authenticated user.
+ *
+ * `-o json` came to `api-resources` in kubectl 1.30; an older one fails here
+ * and the caller goes without. The output is one APIResourceList whose
+ * entries carry their own group and version; an array of lists, or entries
+ * that leave them to the list's `groupVersion`, are read too.
+ */
+export async function listApiResources(context: string, signal?: AbortSignal): Promise<ApiResource[]> {
+  const raw = await run(['api-resources', '-o', 'json', '--request-timeout=20s'], context, 30000, signal);
+  const parsed = JSON.parse(raw);
+  const lists: any[] = Array.isArray(parsed) ? parsed : [parsed];
+  return lists.flatMap((list) => {
+    const [listGroup, listVersion] = String(list?.groupVersion ?? '').includes('/')
+      ? String(list.groupVersion).split('/')
+      : ['', String(list?.groupVersion ?? '')];
+    return (Array.isArray(list?.resources) ? list.resources : [])
+      .filter((r: any) => typeof r?.name === 'string' && !r.name.includes('/') && typeof r.kind === 'string')
+      .map((r: any): ApiResource => ({
+        name: r.name,
+        singularName: r.singularName || undefined,
+        namespaced: Boolean(r.namespaced),
+        group: r.group ?? listGroup,
+        version: r.version ?? listVersion,
+        kind: r.kind,
+        verbs: Array.isArray(r.verbs) ? r.verbs : [],
+        shortNames: Array.isArray(r.shortNames) ? r.shortNames : undefined
+      }));
+  });
 }
 
 /** One object's reading from metrics-server. Nodes carry `usage`; pods carry it per container. */

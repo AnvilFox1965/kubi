@@ -5,7 +5,10 @@ import * as k from './kubectl';
 import { DashboardCache } from './cache';
 import { eventsFor, notificationMode } from './events';
 import { metricsFor } from './metrics';
-import { Column, GROUPS, KINDS, RAIL_DEFAULT, REFERENCES, Refs, ResourceKind, Row, kindById, labelCellKey, skew, toRow } from './model';
+import {
+  Column, GROUPS, KINDS, RAIL_DEFAULT, REFERENCES, Refs, ResourceKind, Row,
+  customKinds, discoveredKinds, kindById, labelCellKey, skew, toRow
+} from './model';
 
 /** Rail collapse is a global layout preference, shared by every context's panel. */
 const RAIL_COLLAPSED_KEY = 'kubi.railCollapsed';
@@ -314,6 +317,23 @@ export class DashboardPanel {
   private logStream: k.LogStream | undefined;
   /** The context's events, polled in the background and shared by its dashboards; see events.ts. */
   private readonly events: ReturnType<typeof eventsFor>;
+  /**
+   * The kinds this cluster defines through its CRDs; see `customKinds`. Seeded
+   * from the cache, so the rail lists them from the first frame, and kept
+   * current by `discoverCustomKinds`. Shared by the context's dashboards,
+   * which are all handed a new list together.
+   */
+  private customKinds: ResourceKind[] = [];
+  /** When the custom kinds were last looked for; see `rediscoverIfStale`. */
+  private discoveredAt = 0;
+  /** The discovery running, if any, so two never overlap. */
+  private discovery: { done: Promise<void>; abort: AbortController } | undefined;
+  /**
+   * `init` has been posted. A `kinds` message before it would land in a
+   * webview that has nothing to merge it into, and `init` carries the kinds
+   * anyway.
+   */
+  private initialized = false;
 
   /**
    * Reveals the context's most recently focused dashboard, or opens one if
@@ -429,11 +449,14 @@ export class DashboardPanel {
     private readonly contextInfo: k.ContextInfo | undefined
   ) {
     this.cache = DashboardPanel.cache(extension);
+    this.customKinds = cachedCustomKinds(this.cache.get(this.cacheKey(CUSTOM_KINDS_KEY))?.payload);
     // Namespace selection is remembered per context.
     this.namespace = extension.workspaceState.get<string>(this.stateKey());
     // So does the open page, so a reload comes back where it was left. A kind
     // stored by an older version may no longer exist; fall back to the overview
-    // rather than asking for a kind nothing can render.
+    // rather than asking for a kind nothing can render. A custom kind is let
+    // through: whether this cluster still defines it is known only once its
+    // CRDs have been read, which `bootstrap` waits for if it has to.
     const savedKind = extension.workspaceState.get<string>(this.kindStateKey());
     if (savedKind && isKnownKind(savedKind)) {
       this.activeKind = savedKind;
@@ -505,6 +528,11 @@ export class DashboardPanel {
     );
   }
 
+  /** A kind by id: a built-in one, or one this cluster defines. */
+  private kind(id: string): ResourceKind | undefined {
+    return kindById(id) ?? this.customKinds.find((kind) => kind.id === id);
+  }
+
   /** The user's rail, or undefined while it is the default. See RAIL_KINDS_KEY. */
   private railKinds(): string[] | undefined {
     const stored = this.extension.globalState.get<unknown>(RAIL_KINDS_KEY);
@@ -539,6 +567,7 @@ export class DashboardPanel {
     // pure waste — a closed panel shouldn't keep a slow cluster busy.
     this.inFlight?.abort.abort();
     this.inFlight = undefined;
+    this.discovery?.abort.abort();
     this.stopLogs();
     while (this.disposables.length) {
       this.disposables.pop()?.dispose();
@@ -716,6 +745,9 @@ export class DashboardPanel {
         await this.bootstrap();
         break;
       case 'load':
+        // A refresh or a page switch is the user looking again, so a CRD
+        // installed since the last look is picked up then, in the background.
+        this.rediscoverIfStale();
         await this.load(message.kind);
         break;
       case 'cancelLoad':
@@ -845,7 +877,7 @@ export class DashboardPanel {
       case 'goToMissing': {
         const label = message.namespace ? `${message.namespace}/${message.name}` : message.name;
         vscode.window.showInformationMessage(
-          `Kubi: ${kindById(message.kind)?.singular ?? message.kind} ${label} not found`
+          `Kubi: ${this.kind(message.kind)?.singular ?? message.kind} ${label} not found`
         );
         break;
       }
@@ -860,6 +892,20 @@ export class DashboardPanel {
     // A reloaded webview has forgotten the stream it asked for, so nothing
     // would ever stop it and its output would go nowhere.
     this.stopLogs();
+    // A page left on a custom kind that the cache does not hold — the first
+    // open after the cache was cleared — waits for the CRDs, rather than
+    // opening on a table the webview cannot draw. A kind the cluster no longer
+    // defines falls back to the overview, as an unknown built-in one does.
+    // The wait is capped: a cluster that hangs rather than refuses would
+    // otherwise hold the whole dashboard blank for discovery's full timeout.
+    // Discovery carries on behind the overview and fills the rail when it lands.
+    if (CUSTOM_KIND_ID.test(this.activeKind) && !this.kind(this.activeKind)) {
+      await Promise.race([this.discoverCustomKinds(), new Promise((resolve) => setTimeout(resolve, 8000))]);
+      if (!this.kind(this.activeKind)) {
+        this.activeKind = 'overview';
+      }
+    }
+    this.initialized = true;
     this.post({
       type: 'init',
       kinds: this.kindsWithLabelColumns(),
@@ -900,6 +946,9 @@ export class DashboardPanel {
         this.post({ type: 'namespaces', namespaces: cachedNamespaces.payload });
       }
       await this.load(this.activeKind);
+      // Read after the page is on screen, like the namespaces below: the rail
+      // already lists the kinds the cache had, and these only correct it.
+      void this.discoverCustomKinds();
       // Namespaces populate the picker but aren't needed to render; fetch after.
       try {
         const namespaces = await k.listNamespaces(this.contextName);
@@ -1284,7 +1333,7 @@ export class DashboardPanel {
    * follows here.
    */
   private kindsWithLabelColumns(): ResourceKind[] {
-    return KINDS.map((kind) => {
+    return [...KINDS, ...this.customKinds].map((kind) => {
       const added = this.labelColumns(kind.id);
       if (!added.length) return kind;
       const extra: Column[] = added.map((c) => ({ key: labelCellKey(c.key), label: c.label, labelKey: c.key }));
@@ -1321,7 +1370,7 @@ export class DashboardPanel {
    * for the name its column goes by.
    */
   private async addLabelColumn(kindId: string): Promise<void> {
-    const kind = kindById(kindId);
+    const kind = this.kind(kindId);
     if (!kind) return;
     const existing = this.labelColumns(kindId);
     const taken = new Set(existing.map((c) => c.key));
@@ -1363,7 +1412,7 @@ export class DashboardPanel {
   }
 
   private async renameLabelColumn(kindId: string, key: string): Promise<void> {
-    const kind = kindById(kindId);
+    const kind = this.kind(kindId);
     const columns = this.labelColumns(kindId);
     const column = columns.find((c) => c.key === key);
     if (!kind || !column) return;
@@ -1394,8 +1443,14 @@ export class DashboardPanel {
   }
 
   private async loadKind(kindId: string, token: number, signal: AbortSignal): Promise<void> {
-    const kind = kindById(kindId);
+    const kind = this.kind(kindId);
     if (!kind) {
+      // A custom kind kept in the rail, or left open, on a cluster that does
+      // not define it — or no longer does. Said in the table, which would
+      // otherwise sit on a spinner for a fetch that never started.
+      if (CUSTOM_KIND_ID.test(kindId) && token === this.loadToken) {
+        this.post({ type: 'error', kind: kindId, message: `This cluster does not define ${kindId}.` });
+      }
       return;
     }
     const metrics = metricsFor(this.contextName);
@@ -1405,17 +1460,26 @@ export class DashboardPanel {
       // fails the load, and costs nothing for kinds metrics-server does not
       // report on; see `refresh`.
       const [items, refs] = await Promise.all([
-        k.list(
-          kind.id,
-          this.contextName,
-          kind.namespaced ? k.ALL_NAMESPACES : undefined,
-          signal
-        ),
+        kind.id === 'customresourcedefinitions'
+          ? k.listCrds(this.contextName, signal)
+          : k.list(
+            // A custom kind is asked for at the version its printer columns
+            // were read from, which kubectl takes as `plural.version.group`.
+            kind.custom ? `${kind.custom.plural}.${kind.custom.version}.${kind.custom.group}` : kind.id,
+            this.contextName,
+            kind.namespaced ? k.ALL_NAMESPACES : undefined,
+            signal
+          ),
         this.listReferences(kind.id, signal),
         metrics.refresh(kind.id)
       ]);
       if (token !== this.loadToken) {
         return;
+      }
+      // The CRD table reads exactly what discovery does, so it keeps the
+      // custom kinds current for free.
+      if (kind.id === 'customresourcedefinitions') {
+        this.applyCustomKinds(customKinds(items));
       }
       // A full list of events is what the background poll fetches too, so the
       // Events table keeps the bell current while it is open.
@@ -1428,7 +1492,7 @@ export class DashboardPanel {
       // the list was in flight is filled in by it.
       const labelKeys = this.labelColumns(kind.id).map((c) => c.key);
       const rows = items
-        .map((item) => metrics.decorate(kind.id, toRow(kind.id, item, refs, labelKeys), item))
+        .map((item) => metrics.decorate(kind.id, toRow(kind.id, item, refs, labelKeys, kind), item))
         .sort(kindId === 'events' ? byNewest : byNamespaceThenName);
       const generated = Date.now();
       this.cache.set(this.cacheKey(kindId), rows, generated);
@@ -1450,6 +1514,88 @@ export class DashboardPanel {
         const message = describeError(err);
         this.post({ type: 'error', kind: kindId, message });
         this.notifyError(kindId, message);
+        // The CRD went away under an open table: look again, so the rail
+        // stops offering a kind that is gone.
+        if (kind.custom && /doesn't have a resource type|could not find the requested resource/i.test(message)) {
+          void this.discoverCustomKinds();
+        }
+      }
+    }
+  }
+
+  /**
+   * Reads the kinds this cluster defines, at most one run at a time, and hands
+   * them to every dashboard on the context when they changed.
+   *
+   * From the CRDs where they may be listed. Listing them is cluster-scoped,
+   * and an account bound to its own namespaces is often refused it while it
+   * may still list the custom resources in them — so a refusal falls back to
+   * discovery, which every user may read, for the same kinds without their
+   * printer columns. Any other failure keeps the kinds already known: a
+   * cluster that cannot be reached is not one that defines nothing, and
+   * discovery would not answer it either. Quiet either way, as the namespace
+   * list is; the rail simply goes on as it was.
+   */
+  private discoverCustomKinds(): Promise<void> {
+    if (this.discovery) {
+      return this.discovery.done;
+    }
+    const abort = new AbortController();
+    const done = (async () => {
+      try {
+        let kinds: ResourceKind[];
+        try {
+          kinds = customKinds(await k.listCrds(this.contextName, abort.signal));
+        } catch (err) {
+          const stderr = err instanceof k.KubectlError ? err.stderr : '';
+          if (k.isCancelled(err) || !/forbidden/i.test(stderr || describeError(err))) {
+            throw err;
+          }
+          kinds = discoveredKinds(await k.listApiResources(this.contextName, abort.signal));
+        }
+        this.applyCustomKinds(kinds);
+      } catch {
+        // See above: the kinds already known stand.
+        this.discoveredAt = Date.now();
+      } finally {
+        if (this.discovery?.abort === abort) {
+          this.discovery = undefined;
+        }
+      }
+    })();
+    this.discovery = { done, abort };
+    return done;
+  }
+
+  /**
+   * Looks for new CRDs when the last look is a minute old. Each look lists
+   * every CRD in the cluster, which on one with a few big operators is a
+   * second or two of the API server's time, so a burst of page switches costs
+   * one, not one each.
+   */
+  private rediscoverIfStale(): void {
+    if (Date.now() - this.discoveredAt > 60 * 1000) {
+      void this.discoverCustomKinds();
+    }
+  }
+
+  /**
+   * Takes a fresh list of custom kinds for every dashboard on this context,
+   * and redraws the ones whose list changed. Cached, so the next dashboard
+   * opened on the context lists them from its first frame.
+   */
+  private applyCustomKinds(kinds: ResourceKind[]): void {
+    const now = Date.now();
+    const panels = new Set([this, ...(DashboardPanel.open.get(this.contextName) ?? [])]);
+    // Written on every look, not only on a change: a cache cleared from the
+    // About page would otherwise stay without them until a CRD came or went.
+    this.cache.set(this.cacheKey(CUSTOM_KINDS_KEY), kinds, now);
+    for (const panel of panels) {
+      panel.discoveredAt = now;
+      if (JSON.stringify(kinds) === JSON.stringify(panel.customKinds)) continue;
+      panel.customKinds = kinds;
+      if (panel.initialized) {
+        panel.post({ type: 'kinds', kinds: panel.kindsWithLabelColumns() });
       }
     }
   }
@@ -1867,7 +2013,7 @@ export class DashboardPanel {
   private async scale(message: Extract<Inbound, { type: 'action' }>): Promise<void> {
     const { kind, name, namespace } = message;
     const ctx = this.contextName;
-    const meta = kindById(kind);
+    const meta = this.kind(kind);
     const singular = (meta?.singular ?? kind).toLowerCase();
     const label = namespace ? `${namespace}/${name}` : name;
     const current = message.replicas;
@@ -1906,7 +2052,11 @@ export class DashboardPanel {
         `Scale ${singular} "${label}" to 0 in context "${ctx}"?`,
         {
           modal: true,
-          detail: 'This stops every pod it runs.'
+          // A custom resource's controller decides what its replicas are of,
+          // so the warning claims no more than that.
+          detail: meta?.custom
+            ? `Its controller decides what runs at 0 replicas; for most ${meta.label.toLowerCase()}, that stops every pod.`
+            : 'This stops every pod it runs.'
         },
         'Scale to 0'
       );
@@ -2066,7 +2216,7 @@ export class DashboardPanel {
       return;
     }
     const ctx = this.contextName;
-    const meta = kindById(kind);
+    const meta = this.kind(kind);
     const noun = targets.length === 1
       ? (meta?.singular ?? kind).toLowerCase()
       : (meta?.label ?? kind).toLowerCase();
@@ -2131,7 +2281,7 @@ export class DashboardPanel {
       return;
     }
     const ctx = this.contextName;
-    const meta = kindById(kind);
+    const meta = this.kind(kind);
     const singular = (meta?.singular ?? kind).toLowerCase();
     const noun = targets.length === 1 ? singular : (meta?.label ?? kind).toLowerCase();
 
@@ -2175,7 +2325,9 @@ export class DashboardPanel {
         `Scale ${targets.length} ${noun} to 0 in context "${ctx}"?`,
         {
           modal: true,
-          detail: `${list}\n\nThis stops every pod they run.`
+          detail: `${list}\n\n${meta?.custom
+            ? 'Their controller decides what runs at 0 replicas; for most, that stops every pod.'
+            : 'This stops every pod they run.'}`
         },
         'Scale to 0'
       );
@@ -2242,7 +2394,7 @@ export class DashboardPanel {
       return;
     }
     const ctx = this.contextName;
-    const meta = kindById(kind);
+    const meta = this.kind(kind);
     const singular = (meta?.singular ?? kind).toLowerCase();
     const noun = targets.length === 1 ? singular : (meta?.label ?? kind).toLowerCase();
 
@@ -2533,7 +2685,10 @@ export class DashboardPanel {
     // holds the icons. How many there are is known here, though — Overview
     // and the kinds the user keeps — so the list does not grow or shrink as
     // the real one replaces it.
-    const navRows = Array.from({ length: 1 + (this.railKinds() ?? RAIL_DEFAULT).length }, () =>
+    // Only the kinds this cluster has: a custom kind kept from another one is
+    // not drawn here, and a placeholder for it would vanish under the reader.
+    const kept = (this.railKinds() ?? RAIL_DEFAULT).filter((id) => this.kind(id));
+    const navRows = Array.from({ length: 1 + kept.length }, () =>
       `<div class="nav-item"><span class="glyph"></span>${bar('62%')}</div>`
     ).join('');
     return `<div class="rail">`
@@ -2960,11 +3115,35 @@ function terminalEnv(): Record<string, string> | undefined {
 }
 
 /**
+ * The shape of a custom kind's id: a CRD's name, `<plural>.<group>`. Kept in
+ * the rail and its layouts by id, like a built-in kind, and kept there on a
+ * cluster that does not define it: the rail is one list for every context,
+ * and the next cluster may.
+ */
+const CUSTOM_KIND_ID = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)+$/;
+
+/** The cache entry, per context, of the kinds its CRDs define. */
+const CUSTOM_KINDS_KEY = 'customkinds';
+
+/**
+ * Custom kinds as cached. Checked before use, unlike the rows: a kind missing
+ * its singular or columns would throw in the webview's rail rather than paint
+ * a blank cell.
+ */
+function cachedCustomKinds(payload: unknown): ResourceKind[] {
+  if (!Array.isArray(payload)) return [];
+  return payload.filter((kind): kind is ResourceKind =>
+    Boolean(kind) && typeof kind.id === 'string' && CUSTOM_KIND_ID.test(kind.id)
+    && typeof kind.label === 'string' && typeof kind.singular === 'string'
+    && Array.isArray(kind.columns) && Boolean(kind.custom) && Array.isArray(kind.custom.printer));
+}
+
+/**
  * Pages the rail can be left on: every resource kind plus the two views that
  * have no kind behind them.
  */
 function isKnownKind(id: string): boolean {
-  return id === 'overview' || id === 'about' || kindById(id) !== undefined;
+  return id === 'overview' || id === 'about' || kindById(id) !== undefined || CUSTOM_KIND_ID.test(id);
 }
 
 /**
@@ -2973,7 +3152,7 @@ function isKnownKind(id: string): boolean {
  * way to draw an entry that opens nothing.
  */
 function knownKinds(ids: unknown[]): string[] {
-  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && kindById(id) !== undefined))];
+  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && (kindById(id) !== undefined || CUSTOM_KIND_ID.test(id))))];
 }
 
 function sameList(a: string[], b: string[]): boolean {

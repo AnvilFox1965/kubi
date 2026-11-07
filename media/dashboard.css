@@ -534,6 +534,14 @@ body.rail-moving .flyout { display: none !important; }
 }
 
 .title { font-size: 1.15em; font-weight: 600; flex: none; }
+/* A custom kind's API group beside its name: there to tell two kinds of one
+   name apart, so it reads as a footnote to the title rather than part of it. */
+.title-group {
+  margin-left: 0.5em;
+  font-size: 0.78em;
+  font-weight: 400;
+  color: var(--muted);
+}
 .spacer { flex: 1; }
 
 .freshness {

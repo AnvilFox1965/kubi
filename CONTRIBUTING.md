@@ -86,6 +86,13 @@ too wide for the rail. It joins `RAIL_DEFAULT` only if nearly every session
 needs it. If it needs a `kubectl` call that doesn't exist yet, that call belongs
 in `src/kubectl.ts`.
 
+**Custom resources are not declared.** `customKinds` in `src/model.ts` builds
+them per cluster from its CRDs: the id is the CRD's name (`<plural>.<group>`),
+the columns are the CRD's printer columns, and health comes from the shared
+conventions in `buildCustom`. Rows and links name a custom resource by Kind and
+API group, which the webview resolves against the cluster's kinds, so
+`model.ts` stays free of any one cluster.
+
 **Health should reflect what actually goes wrong with that kind.** A bare phase
 is rarely the answer: a crash-looping pod is `phase: Running`, so pod status
 reads container-level `waiting`/`terminated` reasons instead. Something

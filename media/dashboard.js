@@ -818,6 +818,21 @@
       for (const group of state.groups) {
         const members = shown.filter((kind) => kind.group === group.id);
         if (!members.length) continue;
+        if (group.id === 'custom') {
+          // The kinds this cluster defines, headed by the API group that
+          // defines them rather than one heading for all: a few operators
+          // bring dozens, and the group is what tells two Certificates apart.
+          // The extension sends them sorted by group.
+          let heading = null;
+          for (const kind of members) {
+            if (open && kind.custom.group !== heading) {
+              heading = kind.custom.group;
+              items.push(el('div', { class: 'rail-subhead', text: heading, title: heading }));
+            }
+            items.push(kindNavItem(kind, false));
+          }
+          continue;
+        }
         if (open) items.push(el('div', { class: 'rail-subhead', text: group.label }));
         items.push(...members.map((kind) => kindNavItem(kind, false)));
       }
@@ -877,6 +892,9 @@
     const collapsed = state.railCollapsed;
     const id = kind.id;
     const name = kind.short || kind.label;
+    // A custom kind names its API group on hover: two groups may each define
+    // a Certificate, and kept in the rail the two would read the same.
+    const full = kind.custom ? `${kind.label} · ${kind.custom.group}` : kind.label;
     return el('div', {
       class: [
         'nav-item',
@@ -885,7 +903,7 @@
         rowMenu && rowMenu.key === railMenuKey(id) ? 'menu-open' : ''
       ].filter(Boolean).join(' '),
       'data-kind': id,
-      title: !collapsed && kind.short ? kind.label : null,
+      title: !collapsed && (kind.short || kind.custom) ? full : null,
       onclick: () => select(id),
       oncontextmenu: (e) => openRailMenu(e, id),
       onpointerdown: (e) => startRailDrag(e, id),
@@ -904,7 +922,7 @@
           keepKind(id);
         }
       }, plusMark()) : null,
-      collapsed ? el('span', { class: 'flyout' }, kind.label) : null
+      collapsed ? el('span', { class: 'flyout' }, full) : null
     );
   }
 
@@ -962,12 +980,33 @@
    * the default is stored as no list at all, so it goes on following the
    * default as releases change it.
    */
-  function saveRail(ids) {
+  function saveRail(ids, reset = false) {
+    const list = reset ? ids : withHidden(ids);
     const fallback = state.railDefault;
-    const isDefault = ids.length === fallback.length && ids.every((id, i) => id === fallback[i]);
-    state.railKinds = isDefault ? null : ids;
+    const isDefault = list.length === fallback.length && list.every((id, i) => id === fallback[i]);
+    state.railKinds = isDefault ? null : list;
     post({ type: 'setRailKinds', kinds: state.railKinds });
     renderRailOnly();
+  }
+
+  /**
+   * `ids`, the rail as arranged here, with the kept kinds this cluster does
+   * not define put back among them, each after the kind it followed. They are
+   * custom kinds kept on another cluster, and hidden here; but the rail is one
+   * list for every context, and arranging it on this one must not lose them.
+   */
+  function withHidden(ids) {
+    const merged = [...ids];
+    let after = -1;
+    for (const id of state.railKinds || state.railDefault) {
+      if (kindOf(id)) {
+        const at = merged.indexOf(id);
+        if (at !== -1) after = at;
+      } else if (!merged.includes(id)) {
+        merged.splice(++after, 0, id);
+      }
+    }
+    return merged;
   }
 
   /** Adds a kind to the end of the rail's list. */
@@ -1008,7 +1047,7 @@
       label: 'Reset sidebar',
       disabled: !state.railKinds,
       title: 'Put back the default kinds, in their default order',
-      run: () => saveRail(state.railDefault)
+      run: () => saveRail(state.railDefault, true)
     };
     const items = !id ? [reset]
       : at === -1 ? [
@@ -1376,7 +1415,7 @@
       'stroke-linejoin': 'round',
       'aria-hidden': 'true'
     });
-    node.innerHTML = ICONS[id] || ICONS.fallback;
+    node.innerHTML = ICONS[id] || (kindOf(id)?.custom ? ICONS.custom : ICONS.fallback);
     return node;
   }
 
@@ -1388,6 +1427,15 @@
    */
   const ICONS = {
     fallback: '<circle cx="12" cy="12" r="3"/>',
+    // Every kind a cluster defines through a CRD: a piece added to the API.
+    custom: '<path d="M15.39 4.39a1 1 0 0 0 1.68-.474 2.5 2.5 0 1 1 3.014 3.015 1 1 0 0 0-.474 1.68l1.683 1.682'
+      + 'a2.414 2.414 0 0 1 0 3.414L19.61 15.39a1 1 0 0 1-1.68-.474 2.5 2.5 0 1 0-3.014 3.015 1 1 0 0 1 .474 1.68'
+      + 'l-1.683 1.682a2.414 2.414 0 0 1-3.414 0L8.61 19.61a1 1 0 0 0-1.68.474 2.5 2.5 0 1 1-3.014-3.015 1 1 0 0 0'
+      + ' .474-1.68l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 2.5 2.5 0 1 0 3.014-3.015'
+      + ' 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0z"/>',
+    // The definitions themselves: a schema.
+    customresourcedefinitions: '<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/>'
+      + '<path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>',
     // The brand row's collapse hint: a sidebar panel, closing to the left.
     collapse: '<rect x="3" y="3" width="18" height="18" rx="2.5"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/>',
     overview: '<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/>'
@@ -1747,7 +1795,9 @@
     const target = (kind) => ({
       id: kind.id,
       label: kind.label,
-      group: state.groups.find((g) => g.id === kind.group)?.label ?? '',
+      // A custom kind's API group, which says more about it than "Custom
+      // resources" would, and lets "cert" find all of cert-manager's.
+      group: kind.custom ? kind.custom.group : state.groups.find((g) => g.id === kind.group)?.label ?? '',
       words: [kind.id, kind.singular.toLowerCase(), ...(kind.short ? [kind.short.toLowerCase()] : []), ...(kind.aliases || [])],
       singular: kind.singular
     });
@@ -2287,7 +2337,11 @@
     const title = state.active === 'overview' ? 'Overview'
       : state.active === 'about' ? 'About'
         : kind ? kind.label : state.active;
-    const children = [el('span', { class: 'title', text: title })];
+    // A custom kind's API group sits beside its name, quieter: two groups
+    // may define kinds of the same name.
+    const children = [kind && kind.custom
+      ? el('span', { class: 'title', title: kind.id }, title, el('span', { class: 'title-group', text: kind.custom.group }))
+      : el('span', { class: 'title', text: title })];
 
     // On a table the filters share the title's row rather than taking a band
     // of their own under it, which left the title's band holding little but
@@ -5326,6 +5380,7 @@
           : (kind ? kind.label.toLowerCase() : 'items');
         confirmDelete({
           heading: `Delete ${rows.length} ${noun}?`,
+          warning: kind ? deleteWarning(kind, rows) : '',
           labels: rows.map((row) => (row.namespace ? `${row.namespace}/${row.name}` : row.name)),
           confirmLabel: `Delete ${rows.length}`,
           onConfirm: (force) => post({
@@ -5400,7 +5455,22 @@
    * graceful termination, and a setting that remembered itself would carry
    * that into the next delete unnoticed.
    */
-  function confirmDelete({ heading, labels, confirmLabel, onConfirm }) {
+  /**
+   * What a delete takes with it beyond the rows named, said in the dialog.
+   * Only a CRD's is out of the ordinary: the API server deletes every object
+   * of its kind with it, in every namespace, which the list of names alone
+   * would never suggest.
+   */
+  function deleteWarning(kind, rows) {
+    if (kind.id !== 'customresourcedefinitions') return '';
+    if (rows.length === 1) {
+      const defined = kindOf(rows[0].name);
+      return `This also deletes every ${defined ? defined.singular : 'object of its kind'} in the cluster.`;
+    }
+    return 'This also deletes every object of their kinds in the cluster.';
+  }
+
+  function confirmDelete({ heading, labels, confirmLabel, onConfirm, warning = '' }) {
     // Enough names to recognise the set, then a count for the rest, so the
     // dialog stays a readable size even for a hundred rows.
     const sorted = [...labels].sort();
@@ -5431,7 +5501,7 @@
           })
         )
       ),
-      el('div', { class: 'note', text: 'This cannot be undone.' }),
+      el('div', { class: 'note', text: `${warning ? `${warning} ` : ''}This cannot be undone.` }),
       el('div', { class: 'buttons' },
         cancel,
         el('button', { class: 'danger solid', onclick: confirm }, confirmLabel)
@@ -5836,6 +5906,17 @@
             : `Show only the pods of this ${kind.singular.toLowerCase()}`
       });
     }
+    // A CRD's own objects: its table, the way Pods is a workload's.
+    const defined = definedKind(kind, row);
+    if (defined) {
+      actions.push({
+        // Filed under Go to by the row menu, like Pods.
+        id: 'open-kind',
+        label: defined.label,
+        run: () => openDefinedKind(row),
+        title: `Open the ${defined.label} table`
+      });
+    }
     // A workload's logs and shell, through kubectl's own `Kind/name` form:
     // kubectl picks one of its pods, and the pod's default container, and
     // names both in the terminal. Drilling into Pods is the way to choose.
@@ -5899,6 +5980,7 @@
       variant: 'danger',
       run: () => confirmDelete({
         heading: `Delete ${kind.singular.toLowerCase()}?`,
+        warning: deleteWarning(kind, [row]),
         labels: [row.namespace ? `${row.namespace}/${row.name}` : row.name],
         confirmLabel: 'Delete',
         onConfirm: (force) => post({ ...actionMessage(kind, row, 'delete'), force })
@@ -6108,8 +6190,8 @@
     const actions = objectActions(kind, row);
     // Drilling into the pods is a place to go rather than something done to
     // the object, so here it joins the other destinations under Go to.
-    const pods = actions.find((a) => a.id === 'pods');
-    const destinations = [...goToItems(kind, row), ...(pods ? [pods] : [])];
+    const moves = actions.filter((a) => a.id === 'pods' || a.id === 'open-kind');
+    const destinations = [...goToItems(kind, row), ...moves];
     const filters = filterItems(kind, row, clicked);
     return [
       { label: 'Describe', run: () => { selectRow(row); openDetailTab('describe'); }, title: 'kubectl describe, in the detail panel' },
@@ -6130,7 +6212,7 @@
       ...(destinations.length ? [{ label: 'Go to', submenu: destinations }] : []),
       ...(filters.length ? [{ label: 'Filter', submenu: filters }] : []),
       null,
-      ...actions.filter((a) => a !== pods)
+      ...actions.filter((a) => !moves.includes(a))
     ];
   }
 
@@ -6149,9 +6231,16 @@
     Job: { kind: 'cronjobs', name: (job) => /^(.+?)(?:-manual)?-\d{8,}$/.exec(job)?.[1] }
   };
 
-  /** The kind Kubi lists an API Kind under, if any: 'StatefulSet' -> the statefulsets kind. */
-  function kindBySingular(apiKind) {
-    return state.kinds.find((k) => k.singular === apiKind);
+  /**
+   * The kind Kubi lists an API Kind under, if any: 'StatefulSet' -> the
+   * statefulsets kind. With `group`, a kind this cluster defines: two groups
+   * can each have a Certificate, and a built-in name like NetworkPolicy is
+   * free for a CRD to take too.
+   */
+  function kindBySingular(apiKind, group) {
+    return group
+      ? state.kinds.find((k) => k.custom && k.custom.group === group && k.singular === apiKind)
+      : state.kinds.find((k) => !k.custom && k.singular === apiKind);
   }
 
   /**
@@ -6180,7 +6269,7 @@
     };
 
     if (kind.id === 'pods' && row.cells.node) jump({ kind: 'nodes', name: row.cells.node });
-    const owner = row.owner && kindBySingular(row.owner.kind);
+    const owner = row.owner && kindBySingular(row.owner.kind, row.owner.group);
     if (owner) {
       // Outermost first: a pod is usually thought of as its Deployment's, and
       // the ReplicaSet in between is the detail.
@@ -6189,7 +6278,12 @@
       if (name) jump({ kind: above.kind, name, namespace: row.namespace });
       jump({ kind: owner.id, name: row.owner.name, namespace: owner.namespaced ? row.namespace : undefined });
     }
-    for (const link of row.links || []) jump(link);
+    for (const link of row.links || []) {
+      // A custom resource comes named by its Kind and group, which only this
+      // cluster's kinds can turn into a table; see `Link` in model.ts.
+      const linked = link.kind ? kindOf(link.kind) : kindBySingular(link.apiKind, link.group);
+      if (linked) jump({ kind: linked.id, name: link.name, namespace: linked.namespaced ? link.namespace : undefined });
+    }
     return items;
   }
 
@@ -7631,6 +7725,19 @@
    */
   let pendingOrigin = null;
 
+  /** On the CRD table, the kind a row defines, when this cluster serves it. */
+  function definedKind(kind, row) {
+    return kind && kind.id === 'customresourcedefinitions' ? kindOf(row.name) : undefined;
+  }
+
+  /** Opens the table of a CRD's objects, with ← back to the CRD. */
+  function openDefinedKind(row) {
+    const origin = { kind: 'customresourcedefinitions', name: row.name };
+    select(row.name);
+    state.origin = origin;
+    render();
+  }
+
   /** Opens the pods table scoped to one workload, or to the pods on one node. */
   function showOwned(kindId, row) {
     pendingOrigin = { kind: kindId, name: row.name, namespace: row.namespace };
@@ -8213,12 +8320,21 @@
       case 'kinds': {
         // A label column added, renamed or removed, here or in another
         // dashboard. The rows that fill it in follow from the extension.
+        const wasKnown = Boolean(kindOf(state.active));
         state.kinds = message.kinds;
         const kind = kindOf(state.active);
         if (kind && !kind.columns.some((c) => c.key === state.sort.key)
           && !['name', 'namespace', 'status'].includes(state.sort.key)) {
           state.sort = defaultSort(kind.id);
         }
+        // Also the kinds the cluster's CRDs define, which can come and go. A
+        // page whose kind just arrived, or just went, needs its toolbar and
+        // filters drawn again, not only its rows.
+        if (wasKnown !== Boolean(kindOf(state.active))) {
+          render();
+          break;
+        }
+        renderRailOnly();
         renderContentOnly();
         fitTable();
         break;
@@ -8709,7 +8825,8 @@
     }
 
     // Enter opens the row under the cursor, matching what a click on it does;
-    // Shift+Enter drills into its pods instead, for the kinds that have them.
+    // Shift+Enter drills into its pods instead, for the kinds that have them,
+    // and from a CRD into the table of its objects.
     if (e.key === 'Enter') {
       const rows = visibleRows();
       const at = cursorIndex(rows);
@@ -8717,6 +8834,10 @@
       e.preventDefault();
       if (e.shiftKey && ownsPods(state.active)) {
         showOwned(state.active, rows[at]);
+        return;
+      }
+      if (e.shiftKey && definedKind(kindOf(state.active), rows[at])) {
+        openDefinedKind(rows[at]);
         return;
       }
       selectRow(rows[at]);

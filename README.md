@@ -119,15 +119,19 @@ takes you straight there — see [Settings](#settings) for the full list.
   | Group | Kinds |
   | --- | --- |
   | Workloads | Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs, HorizontalPodAutoscalers |
-  | Cluster | Nodes, Events, Namespaces |
+  | Cluster | Nodes, Events, Namespaces, CustomResourceDefinitions |
   | Network | Services, Ingresses, Endpoints, NetworkPolicies, IngressClasses |
   | Config | ConfigMaps, Secrets |
   | Storage | PersistentVolumeClaims, PersistentVolumes, StorageClasses |
   | Policy | ResourceQuotas, LimitRanges, PodDisruptionBudgets, PriorityClasses, ValidatingWebhookConfigurations, MutatingWebhookConfigurations |
   | Access | ServiceAccounts, Roles, RoleBindings, ClusterRoles, ClusterRoleBindings |
 
+  Below those, **More** lists the kinds the cluster defines through its own
+  CRDs, headed by API group (`cert-manager.io`, `monitoring.coreos.com`); see
+  [Custom resources](#custom-resources).
+
   Kinds go by their Kubernetes names. The few too long for the sidebar show
-  their short name there instead (HPA, PVC, PDB), with the full name on hover.
+  their short name there instead (HPA, PVC, PDB, CRD), with the full name on hover.
   Add, remove and reorder them as described under
   [Make it yours](#make-it-yours).
 
@@ -213,6 +217,47 @@ it, close the drawer or 30 seconds pass, and **Copy**, which puts it on the
 clipboard without displaying it. A value that is not UTF-8 shows as
 `<binary, N bytes>` and copies as base64.
 
+### Custom resources
+
+Every kind the cluster defines through a CustomResourceDefinition is listed
+under **More**, headed by its API group, and found by Go to under its name, its
+short names or its group. Add the ones you use to the sidebar like any other
+kind. The sidebar is one list for every cluster, so a custom kind you keep is
+simply not shown on a cluster that does not define it, and is back where you
+put it on one that does.
+
+A custom kind's table has the same columns `kubectl get` prints for it, taken
+from the CRD's printer columns for the version kubectl would show. Its status
+is read from the conventions controllers share, since nothing more specific is
+known about it:
+
+- a `Ready` (or `Available`, `Synced`, …) condition that is `False` is a
+  failure, with its reason; one that is `Unknown`, a `Reconciling` condition,
+  or a status written for an older generation of the spec reads as in progress,
+  and `Stalled` as failed;
+- otherwise Argo CD's `status.health.status`, or a `status.phase` or
+  `status.state` word, sorted by what it says;
+- an object being deleted reads Terminating, and one with `spec.suspend` or
+  `spec.paused` set reads grey;
+- a kind with a status subresource whose object has no status yet reads
+  Pending: no controller has reported on it.
+
+Describe, YAML, Edit and Delete work as on any kind, and Scale is offered when
+the CRD has a scale subresource. Go to follows a custom resource from the
+objects it owns, from its events and from an autoscaler that drives it.
+
+The **CustomResourceDefinitions** table (`crd` in Go to) lists the definitions
+themselves, with their group, kind, scope and served versions; one that is
+stuck deleting, waiting on its objects' finalizers, reads as a warning. A
+row's **Go to**, its drawer, or **Shift**+**Enter** opens the table of that
+CRD's objects. Deleting a CRD deletes every object of its kind, and the
+confirmation says so.
+
+New CRDs are picked up when you switch pages or refresh, at most once a minute.
+An account that may not list CRDs — common for one bound to its own namespaces
+— still sees the custom kinds the API server serves, found through discovery,
+with only the name, namespace, status and age columns.
+
 ### About
 
 The last item in the rail opens with Kubi's own version and links to the GitHub
@@ -243,7 +288,9 @@ a pod's node, its controller (the Deployment and ReplicaSet, or the StatefulSet,
 DaemonSet, Job or CronJob) and the volume claims it mounts; a ReplicaSet's
 Deployment and a Job's CronJob; a Service's pods and Endpoints; an Ingress's
 Services; the object an event is about; an autoscaler's target; a volume claim's
-volume and back; a binding's role and service accounts. The object's table opens
+volume and back; a binding's role and service accounts; and the custom
+resource that owns an object, that an event is about, or that an autoscaler
+drives. The object's table opens
 with its row selected and its drawer open, and **←** (or **Esc**) goes back.
 
 ### Filtering
@@ -362,8 +409,6 @@ them in the dashboard itself, as described under
 - **All standard Kubernetes resources** — some are still missing.
 - **More keyboard shortcuts** — reach the common actions from the row you are
   already on, without the drawer or the mouse.
-- **Custom resources** — opt in to the CRDs your cluster defines and get them
-  in the rail beside the built-in kinds.
 - **More settings** — more of the defaults above made yours, per workspace.
 - **Refactor filtering** - UI improvements
 
