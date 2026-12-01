@@ -4,6 +4,12 @@ All notable changes to Kubi are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] — 2026-12-01
+
+### Added
+
+- Add custom resources: every kind the cluster's CRDs define is listed under More by API group, with the columns kubectl get prints for it and a health read from the conventions controllers share. A CustomResourceDefinitions table opens each CRD's objects, Go to follows owners, events and autoscalers to custom resources, and an account that may not list CRDs still finds the kinds through discovery.
+
 ## [1.4.0] — 2026-10-26
 
 ### Added
