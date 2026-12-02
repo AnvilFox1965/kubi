@@ -163,6 +163,15 @@ class ContextEvents {
    * shared, and one dashboard moving on is no reason to cancel it for the
    * others.
    */
+  /**
+   * Drops the freshness so the next refresh really fetches. Called when the
+   * namespace scope changes: the issues held were read across the previous
+   * scope, and a cached "quiet" would hide what the new one reveals.
+   */
+  invalidate(): void {
+    this.fetchedAt = 0;
+  }
+
   refresh(): Promise<void> {
     if (Date.now() - this.fetchedAt < FRESH_MS) {
       return Promise.resolve();

@@ -756,8 +756,15 @@ export class DashboardPanel {
       case 'setNamespace':
         // Purely a view preference: every fetch already spans all namespaces,
         // so the webview filters the rows it holds and nothing is re-fetched.
+        // Except on a namespace-restricted account, where the pick also scopes
+        // the reads (see setNamespaceScope) — there the rows on screen must
+        // match it, so the active tab and the events cache are refetched.
         this.namespace = message.namespace;
+        k.setNamespaceScope(this.contextName, message.namespace);
         await this.extension.workspaceState.update(this.stateKey(), message.namespace);
+        this.cache.clearContext(this.contextName);
+        this.events.invalidate();
+        await this.load(this.activeKind);
         break;
       case 'setRailCollapsed':
         // A layout preference rather than a per-cluster one, so it is global:
@@ -934,9 +941,14 @@ export class DashboardPanel {
       this.post({ type: 'editing', editing: [...this.editing] });
     }
     try {
+      // Publish the namespace before the first load: on a namespace-restricted
+      // account (see setNamespaceScope) the reads follow it, and a bootstrap
+      // that fetched first would die on a cluster-scope Forbidden before the
+      // picker is on screen.
       if (!this.namespace) {
         this.namespace = this.defaultNamespace();
       }
+      k.setNamespaceScope(this.contextName, this.namespace);
       this.post({ type: 'namespace', namespace: this.namespace });
       // Replay the cached picker list before any network call so the namespace
       // the user last chose is selectable straight away.
@@ -969,9 +981,14 @@ export class DashboardPanel {
    * artifact of the last `kubectl -n` (often `default` or `kube-system`) rather
    * than what someone wants to see first, and starting narrowed to it makes the
    * dashboard look empty. The picker is right there to filter it down.
+   *
+   * A context whose kubeconfig declares a namespace opens scoped to it instead:
+   * that is the one namespace a ServiceAccount-restricted account is guaranteed
+   * to read, and an unrestricted first view would die on a cluster-scope
+   * Forbidden before anything is on screen. Wide contexts are unaffected.
    */
   private defaultNamespace(): string {
-    return k.ALL_NAMESPACES;
+    return this.contextInfo?.namespace || k.ALL_NAMESPACES;
   }
 
   /**
