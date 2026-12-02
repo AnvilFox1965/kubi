@@ -134,8 +134,8 @@ class ContextEvents {
         clearInterval(this.timer);
         this.timer = undefined;
         this.abort.abort();
-        // The aborted fetch never settles into a usable result, and holding it
-        // would have the next dashboard's first poll join a dead promise.
+        // The abort's rejection lands a tick later; a dashboard opened in that
+        // tick would otherwise join it and skip its first poll.
         this.inFlight = undefined;
       }
     });

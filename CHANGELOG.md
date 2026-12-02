@@ -9,7 +9,7 @@ All notable changes to Kubi are documented here. The format follows
 ### Added
 
 - Add custom resources: every kind the cluster's CRDs define is listed under More by API group, with the columns kubectl get prints for it and a health read from the conventions controllers share. A CustomResourceDefinitions table opens each CRD's objects, Go to follows owners, events and autoscalers to custom resources, and an account that may not list CRDs still finds the kinds through discovery.
-- Add `kubi.namespaceScope`: the namespace picker now scopes the kubectl reads, so a namespace-restricted account — a ServiceAccount bound to its own namespaces — works instead of failing every page with a cluster-scope Forbidden. A context that declares a namespace opens on it; `off` restores the old filter-only behaviour.
+- Add `kubi.namespaceScope`: the namespace picker now scopes the kubectl reads, so a namespace-restricted account — a ServiceAccount bound to its own namespaces — works instead of failing every page with a cluster-scope Forbidden. A context that declares a namespace opens on it only when the account cannot read at the cluster scope; `off` restores the old filter-only behaviour.
 
 ## [1.4.0] — 2026-10-26
 

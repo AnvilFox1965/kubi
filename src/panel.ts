@@ -514,10 +514,11 @@ export class DashboardPanel {
         // not on the next reload; turning it on re-scopes the open tab.
         if (e.affectsConfiguration('kubi.namespaceScope')) {
           k.setNamespaceScope(this.contextName, this.namespace);
-          this.cache.clearContext(this.contextName);
           this.events.invalidate();
-          this.cancelLoad();
-          void this.load(this.activeKind);
+          if (this.scopeSensitive(this.activeKind)) {
+            this.cancelLoad();
+            void this.load(this.activeKind);
+          }
         }
         // Applied to open dashboards as it changes, so trying it out needs no
         // reload.
@@ -773,14 +774,15 @@ export class DashboardPanel {
         k.setNamespaceScope(this.contextName, message.namespace);
         await this.extension.workspaceState.update(this.stateKey(), message.namespace);
         if (k.scopeEnabled() && previous !== message.namespace) {
-          this.cache.clearContext(this.contextName);
           this.events.invalidate();
-          // A load already running was scoped to the namespace just left, and
-          // `load` would drop this one as redundant against it. Cancelling is
-          // what makes the new scope take effect now rather than on the next
-          // poll.
-          this.cancelLoad();
-          await this.load(this.activeKind);
+          if (this.scopeSensitive(this.activeKind)) {
+            // A load already running was scoped to the namespace just left,
+            // and `load` would drop this one as redundant against it.
+            // Cancelling is what makes the new scope take effect now rather
+            // than on the next poll.
+            this.cancelLoad();
+            await this.load(this.activeKind);
+          }
         }
         break;
       }
@@ -950,9 +952,6 @@ export class DashboardPanel {
       rowHeight: rowHeight(),
       extension: extensionInfo(this.extension.extension)
     });
-    // The bell paints with the first frame, from whatever the store holds —
-    // the last session's issues until the first poll lands.
-    this.postNotifications();
     // A webview reload loses its state but not the kubectl processes behind it,
     // so edits in flight have to be replayed or their buttons come back enabled.
     if (this.editing.size) {
@@ -964,10 +963,15 @@ export class DashboardPanel {
       // that fetched first would die on a cluster-scope Forbidden before the
       // picker is on screen.
       if (!this.namespace) {
-        this.namespace = this.defaultNamespace();
+        this.namespace = await this.defaultNamespace();
       }
       k.setNamespaceScope(this.contextName, this.namespace);
       this.post({ type: 'namespace', namespace: this.namespace });
+      // The bell paints with the first frame, from whatever the store holds —
+      // the last session's issues until the first poll lands. Posted after the
+      // namespace is known, so the snapshot is cached under the scope it was
+      // read in.
+      this.postNotifications();
       // Replay the cached picker list before any network call so the namespace
       // the user last chose is selectable straight away.
       const nsKey = DashboardCache.key(this.contextName, 'namespaces', undefined);
@@ -995,29 +999,46 @@ export class DashboardPanel {
   }
 
   /**
-   * Opens showing every namespace, unless the context declares one and
-   * `kubi.namespaceScope` is on.
+   * Opens showing every namespace, unless the account cannot read at the
+   * cluster scope and the context declares the one namespace it can.
    *
    * A kubeconfig context namespace is usually an artifact of the last
    * `kubectl -n` (often `default` or `kube-system`) rather than what someone
    * wants to see first, and starting narrowed to it makes the dashboard look
-   * empty. The picker is right there to filter it down.
-   *
-   * With the scope on it is not just a filter, though: it is the one namespace
-   * a ServiceAccount-restricted account is guaranteed to read, and an
-   * unrestricted first view would die on a cluster-scope Forbidden before
-   * anything is on screen. So there the declared namespace is the right start.
+   * empty. So it is only used when the alternative is a Forbidden on the
+   * first fetch — which is exactly the namespace-restricted account the
+   * scope exists for.
    */
-  private defaultNamespace(): string {
-    return (k.scopeEnabled() && this.contextInfo?.namespace) || k.ALL_NAMESPACES;
+  private async defaultNamespace(): Promise<string> {
+    const declared = this.contextInfo?.namespace;
+    if (!k.scopeEnabled() || !declared) {
+      return k.ALL_NAMESPACES;
+    }
+    return (await k.canListAllNamespaces(this.contextName)) ? k.ALL_NAMESPACES : declared;
   }
 
   /**
-   * Cache key for a kind. Payloads always span every namespace, so the selected
-   * namespace is not part of the identity — switching it reuses this entry.
+   * Whether this page's payload depends on the namespace scope. A namespaced
+   * kind's rows do; the Overview's pod counts do; the bell's issues do. A
+   * cluster-scoped kind, the CRD list and the About page do not.
+   */
+  private scopeSensitive(kindId: string): boolean {
+    return kindId === 'overview' || kindId === 'notifications' || Boolean(this.kind(kindId)?.namespaced);
+  }
+
+  /**
+   * Cache key for a kind. A payload read under a namespace scope belongs to
+   * that scope, so the scope is part of the identity: switching the picker
+   * reads a different entry instead of replaying the previous scope's rows.
+   * Kinds whose payload does not depend on it — a cluster-scoped one, the CRD
+   * list, the About page — keep one entry for every scope.
    */
   private cacheKey(kindId: string): string {
-    return DashboardCache.key(this.contextName, kindId, undefined);
+    return DashboardCache.key(
+      this.contextName,
+      kindId,
+      this.scopeSensitive(kindId) && k.scopeEnabled() ? this.namespace : undefined
+    );
   }
 
   /** Replays the last known payload for a kind so the view is never blank. */

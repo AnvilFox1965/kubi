@@ -51,6 +51,26 @@ export function setNamespaceScope(context: string, namespace?: string): void {
 }
 
 /**
+ * Whether this context may list a namespaced kind across the cluster. A
+ * namespace-restricted ServiceAccount is refused, and the dashboard has to
+ * open on the one namespace it can read rather than die on the first fetch.
+ *
+ * `auth can-i` is a SelfSubjectAccessReview — one round trip, no list — and it
+ * exits non-zero on "no".
+ *
+ * shortcut: any failure counts as "no", including an unreachable cluster;
+ * narrowing then is harmless, the load fails either way.
+ */
+export async function canListAllNamespaces(context: string): Promise<boolean> {
+  try {
+    await run(['auth', 'can-i', 'list', 'pods', '--all-namespaces'], context, 8000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Thrown when a run was aborted through its signal rather than failing on its
  * own. Callers tell the two apart to keep a cancellation out of the UI: nobody
  * needs an error banner for the refresh they just stopped.
