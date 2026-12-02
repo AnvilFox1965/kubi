@@ -120,7 +120,7 @@
         "kubi.editorCommand": {
           "type": "string",
           "default": "code --wait",
-          "description": "Editor command used as KUBE_EDITOR for 'kubectl edit'. Must block until the file is closed (e.g. 'code --wait')."
+          "description": "Editor command used as KUBE_EDITOR for 'kubectl edit'. Must block until the file is closed (e.g. 'code --wait'). Ignored on VS Code Server (Remote/code-server), where edits run through the workspace instead."
         },
         "kubi.autoRefreshSeconds": {
           "type": "number",

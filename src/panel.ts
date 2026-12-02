@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import * as k from './kubectl';
 import { DashboardCache } from './cache';
@@ -1993,6 +1995,139 @@ export class DashboardPanel {
     this.logStream = undefined;
   }
 
+  /**
+   * Opens the object for editing. `kubectl edit` waits on its $KUBE_EDITOR, and
+   * in VS Code Server (Remote / code-server) `code --wait` never returns after
+   * the tab closes — the editor process stays attached to the window, so
+   * kubectl, and with it this promise, hang forever.
+   *
+   * There, the object is fetched, opened as an untitled YAML tab, and applied
+   * from the file on save instead; the tab's close is what ends the edit. The
+   * unchanged save-to-cancel behaviour of `kubectl edit` is kept: closing
+   * without saving applies nothing.
+   */
+  private async runEdit(
+    kind: string,
+    name: string,
+    ctx: string,
+    namespace: string | undefined,
+    label: string
+  ): Promise<string | undefined> {
+    if (this.isRemoteEditor()) {
+      return this.editInWorkspace(kind, name, ctx, namespace, label);
+    }
+    const result = await k.edit(kind, name, ctx, namespace);
+    const cancelled = editCancelled(result);
+    vscode.window.showInformationMessage(
+      cancelled ? `Kubi: ${cancelled} (${label})` : `Kubi: edited ${label}`
+    );
+    return cancelled;
+  }
+
+  /**
+   * Whether the extension host runs inside VS Code Server (Remote SSH / WSL,
+   * containers, code-server), where `code --wait` as KUBE_EDITOR never returns
+   * after the tab closes and the edit hangs. A remote host is any of those; a
+   * web UI (code-server, vscode.dev) has no local `code` CLI to launch at all.
+   */
+  private isRemoteEditor(): boolean {
+    return vscode.env.remoteName !== undefined || vscode.env.uiKind === vscode.UIKind.Web;
+  }
+
+  /**
+   * The VS Code Server path: edit without `code --wait`. Fetches the live YAML
+   * into a real file — an untitled document offers only "Save as" to the
+   * browser in code-server, so Ctrl+S there could never land — opens it beside
+   * the dashboard, and watches the tab: every save applies, a failed apply
+   * leaves the tab open so the problem can be fixed and the save repeated, and
+   * closing the tab ends the edit — the stand-in for quitting the editor.
+   * Closing without a landed apply counts as cancelled, as it does in
+   * `kubectl edit`.
+   */
+  private async editInWorkspace(
+    kind: string,
+    name: string,
+    ctx: string,
+    namespace: string | undefined,
+    label: string
+  ): Promise<string | undefined> {
+    const yaml = await k.getYaml(kind, name, ctx, namespace);
+    // A real file, not an untitled document: in code-server an untitled tab
+    // offers only "Save as" at the browser, so Ctrl+S could never land. The
+    // file lives in the extension host's tmp — the machine kubectl runs on —
+    // and is removed when the tab closes. Name follows applyText's scheme:
+    // object label, then pid, so edits of different objects never collide.
+    const file = path.join(os.tmpdir(), `kubi-edit-${label.replace(/[^A-Za-z0-9._-]+/g, '-')}-${process.pid}.yaml`);
+    await fs.promises.writeFile(file, yaml, 'utf8');
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+    await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+
+    return new Promise((resolve) => {
+      let done = false;
+      let applied = false;
+      let applying = false;
+      const subs: vscode.Disposable[] = [];
+      // Two end-of-edit signals, because neither is guaranteed everywhere:
+      // `onDidCloseTextDocument` may never fire for a cached file document,
+      // and the tab-group event does not exist on very old hosts. Whichever
+      // arrives first ends the edit; `done` keeps the second one quiet.
+      const finish = (cancelled: string | undefined) => {
+        if (done) {
+          return;
+        }
+        done = true;
+        subs.forEach((s) => s.dispose());
+        void fs.promises.rm(file, { force: true });
+        if (cancelled) {
+          vscode.window.showInformationMessage(`Kubi: ${cancelled} (${label})`);
+        }
+        resolve(cancelled);
+      };
+      subs.push(
+        vscode.workspace.onDidSaveTextDocument(async (d) => {
+          // `applying` also keeps a second Ctrl+S queued behind the first from
+          // racing it with two applies of the same text.
+          if (d !== doc || applying) {
+            return;
+          }
+          applying = true;
+          try {
+            await k.applyFile(file, ctx);
+            applied = true;
+            vscode.window.showInformationMessage(`Kubi: edited ${label}`);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Kubi: apply failed for ${label}: ${describeError(err)} — fix it and save again`
+            );
+          }
+          applying = false;
+        }),
+        vscode.workspace.onDidCloseTextDocument((d) => {
+          if (d === doc) {
+            finish(applied ? undefined : 'edit cancelled');
+          }
+        })
+      );
+      // The reliable close signal: the tab is gone from every group. Firing
+      // only on a removal keeps a moved tab from ending the edit.
+      const tabs = vscode.window.tabGroups;
+      const tabOpen = () =>
+        tabs.all.some((group) =>
+          group.tabs.some(
+            (tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === doc.uri.toString()
+          )
+        );
+      subs.push(
+        tabs.onDidChangeTabs(() => {
+          if (!tabOpen()) {
+            finish(applied ? undefined : 'edit cancelled');
+          }
+        })
+      );
+      this.disposables.push(...subs);
+    });
+  }
+
   private async runAction(message: Extract<Inbound, { type: 'action' }>): Promise<void> {
     const { action, kind, name, namespace } = message;
     const ctx = this.contextName;
@@ -2010,21 +2145,14 @@ export class DashboardPanel {
           }
           const label = namespace ? `${namespace}/${name}` : name;
           this.setEditing(key, true);
-          let cancelled: string | undefined;
           try {
-            // kubectl holds the temp file open until the tab is closed, so this
-            // awaits the user.
-            const result = await k.edit(kind, name, ctx, namespace);
-            cancelled = editCancelled(result);
-            vscode.window.showInformationMessage(
-              cancelled ? `Kubi: ${cancelled} (${label})` : `Kubi: edited ${label}`
-            );
+            const cancelled = await this.runEdit(kind, name, ctx, namespace, label);
+            // Nothing was applied on a cancel, so there is nothing to re-fetch.
+            if (!cancelled) {
+              await this.load(this.activeKind);
+            }
           } finally {
             this.setEditing(key, false);
-          }
-          // Nothing was applied on a cancel, so there is nothing to re-fetch.
-          if (!cancelled) {
-            await this.load(this.activeKind);
           }
           break;
         }

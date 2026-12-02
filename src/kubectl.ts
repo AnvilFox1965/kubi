@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'child_process';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -123,6 +124,14 @@ function withKubeconfig(args: string[]): string[] {
 }
 
 /**
+ * Ceiling on one kubectl reply. `-o json` returns whole objects, and a
+ * cluster-wide list of Secrets — base64 certs and tokens per item — crossed
+ * the previous 32 MB, killing the list with "stdout maxBuffer length
+ * exceeded".
+ */
+const MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
  * Runs kubectl against an explicit context. Every caller passes one so the
  * extension never depends on (or mutates) the kubeconfig's current-context.
  *
@@ -149,7 +158,7 @@ export function run(
     execFile(
       binary(),
       full,
-      { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, signal },
+      { timeout: timeoutMs, maxBuffer: MAX_BUFFER, signal },
       (err, stdout, stderr) => {
         if (err) {
           // An abort surfaces as a killed process, which is indistinguishable
@@ -654,7 +663,7 @@ export async function neatYaml(resource: string, name: string, context: string, 
 function runWithStdin(args: string[], input: string, timeoutMs = 30000): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      binary(), args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 },
+      binary(), args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER },
       (err, stdout, stderr) => {
         if (err) {
           const detail = (stderr || err.message).trim();
@@ -864,7 +873,7 @@ export function edit(resource: string, name: string, context: string, namespace?
       args,
       {
         timeout: 0,
-        maxBuffer: 32 * 1024 * 1024,
+        maxBuffer: MAX_BUFFER,
         env: {
           ...process.env,
           KUBE_EDITOR: editor,
@@ -882,4 +891,31 @@ export function edit(resource: string, name: string, context: string, namespace?
       }
     );
   });
+}
+
+/**
+ * Applies a file's manifest to its cluster. The workspace edit flow lands here;
+ * apply merges rather than replaces, so server-defaulted fields the editor
+ * shows do not wipe anything the controller manages.
+ */
+export function applyFile(file: string, context: string): Promise<string> {
+  return run(['apply', '-f', file], context, 60000);
+}
+
+/**
+ * Applies a manifest handed over as text. Written to a temp file first, because
+ * `kubectl apply -f -` would read stdin, and a pipe is one more thing to keep
+ * alive across the editor; a file is simpler. The temp file lives in the user's
+ * tmp directory and is removed as soon as kubectl exits. Only the edit flow
+ * writes it, and that flow already holds the object's YAML in memory. The
+ * manifest carries its own namespace, so none is passed on.
+ */
+export async function applyText(text: string, context: string, label: string): Promise<string> {
+  const file = path.join(os.tmpdir(), `kubi-edit-${label.replace(/[^A-Za-z0-9._-]+/g, '-')}-${process.pid}.yaml`);
+  await fs.promises.writeFile(file, text, 'utf8');
+  try {
+    return await applyFile(file, context);
+  } finally {
+    await fs.promises.rm(file, { force: true });
+  }
 }

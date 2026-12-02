@@ -4,12 +4,22 @@ All notable changes to Kubi are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add `kubi.namespaceScope`: the namespace picker now scopes the kubectl reads, so a namespace-restricted account — a ServiceAccount bound to its own namespaces — works instead of failing every page with a cluster-scope Forbidden. A context that declares a namespace opens on it only when the account cannot read at the cluster scope; `off` restores the old filter-only behaviour.
+
+### Fixed
+
+- Fix `kubectl edit` hanging forever on VS Code Server (Remote SSH/WSL, dev containers, code-server): there `code --wait` as the editor never returns after the tab closes, so the edit never finished. On a server the object is now fetched, opened as a YAML tab beside the dashboard, and applied on save (`kubectl apply`); closing the tab without a landed apply cancels the edit, and a failed apply keeps the tab open to fix and save again. Desktop VS Code keeps the `code --wait` flow and the `kubi.editorCommand` setting, which is ignored where the workspace flow runs.
+- Fix `kubectl get failed: stdout maxBuffer length exceeded` on cluster-wide lists of bulky kinds — Secrets above all, whose items carry base64 certificates and tokens. The reply buffer kubectl's output is read into grew from 32 MB to 256 MB; a list bigger than that is still refused, but a real cluster stays well under it.
+
 ## [1.5.0] — 2026-12-01
 
 ### Added
 
 - Add custom resources: every kind the cluster's CRDs define is listed under More by API group, with the columns kubectl get prints for it and a health read from the conventions controllers share. A CustomResourceDefinitions table opens each CRD's objects, Go to follows owners, events and autoscalers to custom resources, and an account that may not list CRDs still finds the kinds through discovery.
-- Add `kubi.namespaceScope`: the namespace picker now scopes the kubectl reads, so a namespace-restricted account — a ServiceAccount bound to its own namespaces — works instead of failing every page with a cluster-scope Forbidden. A context that declares a namespace opens on it only when the account cannot read at the cluster scope; `off` restores the old filter-only behaviour.
 
 ## [1.4.0] — 2026-10-26
 
