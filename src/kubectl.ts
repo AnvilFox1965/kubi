@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'child_process';
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -10,6 +11,65 @@ export class KubectlError extends Error {
 }
 
 export const ALL_NAMESPACES = '__all__';
+
+/**
+ * Per context, the namespace the dashboard's picker has chosen, which namespaced
+ * reads follow instead of the cluster scope. A namespace-restricted account — a
+ * ServiceAccount bound to its own namespaces, common on managed clusters — is
+ * refused every cluster-scope list, and one such fetch fails the whole page:
+ *
+ *     Error from server (Forbidden): pods is forbidden: User
+ *     "system:serviceaccount:…:…" cannot list resource "pods" in API group ""
+ *     at the cluster scope
+ *
+ * Scoped by context rather than held on the panel, so several dashboards open
+ * on different clusters never fight over one value. Mutations are never
+ * rewritten: a silent namespace rewrite must never act on the wrong object.
+ */
+const scopedNamespaces = new Map<string, string>();
+
+/** Whether reads follow the picker (`kubeconfig`, the default) or not (`off`). */
+export function scopeEnabled(): boolean {
+  return vscode.workspace.getConfiguration('kubi').get<string>('namespaceScope') !== 'off';
+}
+
+/** The namespace a namespaced read on this context is scoped to, if any. */
+function scopedNamespace(context: string): string | undefined {
+  return scopeEnabled() ? scopedNamespaces.get(context) : undefined;
+}
+
+/**
+ * Publishes the namespace the picker chose for a context. Passing no namespace,
+ * or the "all namespaces" marker, clears the scope and the reads go back to the
+ * cluster scope they span by default.
+ */
+export function setNamespaceScope(context: string, namespace?: string): void {
+  if (!namespace || namespace === ALL_NAMESPACES) {
+    scopedNamespaces.delete(context);
+  } else {
+    scopedNamespaces.set(context, namespace);
+  }
+}
+
+/**
+ * Whether this context may list a namespaced kind across the cluster. A
+ * namespace-restricted ServiceAccount is refused, and the dashboard has to
+ * open on the one namespace it can read rather than die on the first fetch.
+ *
+ * `auth can-i` is a SelfSubjectAccessReview — one round trip, no list — and it
+ * exits non-zero on "no".
+ *
+ * shortcut: any failure counts as "no", including an unreachable cluster;
+ * narrowing then is harmless, the load fails either way.
+ */
+export async function canListAllNamespaces(context: string): Promise<boolean> {
+  try {
+    await run(['auth', 'can-i', 'list', 'pods', '--all-namespaces'], context, 8000);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Thrown when a run was aborted through its signal rather than failing on its
@@ -64,12 +124,24 @@ function withKubeconfig(args: string[]): string[] {
 }
 
 /**
+ * Ceiling on one kubectl reply. `-o json` returns whole objects, and a
+ * cluster-wide list of Secrets — base64 certs and tokens per item — crossed
+ * the previous 32 MB, killing the list with "stdout maxBuffer length
+ * exceeded".
+ */
+const MAX_BUFFER = 256 * 1024 * 1024;
+
+/**
  * Runs kubectl against an explicit context. Every caller passes one so the
  * extension never depends on (or mutates) the kubeconfig's current-context.
  *
  * An optional `signal` kills the process. Dropping a promise on the floor does
  * not stop the kubectl behind it, and a cancelled refresh that leaves its
  * processes running is exactly the pile-up cancelling was meant to avoid.
+ *
+ * Nothing here rewrites the argv: a read that must follow the picker is scoped
+ * by `readScope` before it gets here, and a mutation is never re-scoped — a
+ * silent namespace rewrite must never act on the wrong object.
  */
 export function run(
   args: string[],
@@ -86,7 +158,7 @@ export function run(
     execFile(
       binary(),
       full,
-      { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024, signal },
+      { timeout: timeoutMs, maxBuffer: MAX_BUFFER, signal },
       (err, stdout, stderr) => {
         if (err) {
           // An abort surfaces as a killed process, which is indistinguishable
@@ -103,6 +175,23 @@ export function run(
       }
     );
   });
+}
+
+/**
+ * The namespace flag for a read the caller left open. `ALL_NAMESPACES` means
+ * the caller wants a namespaced kind across the cluster, which a restricted
+ * account is refused — so the picker's namespace takes over there. A caller
+ * that passed a namespace, or none at all for a cluster-scoped kind, is left
+ * alone: the kind's own scope is the caller's to know, and it does.
+ *
+ * Reads only. `scopeArgs` below is the mutation side and never re-scopes.
+ */
+function readScope(namespace: string | undefined, context: string): string[] {
+  if (namespace !== ALL_NAMESPACES) {
+    return namespace ? ['-n', namespace] : [];
+  }
+  const ns = scopedNamespace(context);
+  return ns ? ['-n', ns] : ['--all-namespaces'];
 }
 
 async function runJson<T>(args: string[], context?: string, signal?: AbortSignal): Promise<T> {
@@ -305,12 +394,7 @@ export async function list(
   signal?: AbortSignal,
   selector?: string
 ): Promise<KubeObject[]> {
-  const args = ['get', resource];
-  if (namespace === ALL_NAMESPACES) {
-    args.push('--all-namespaces');
-  } else if (namespace) {
-    args.push('-n', namespace);
-  }
+  const args = ['get', resource, ...readScope(namespace, context)];
   if (selector) {
     args.push('-l', selector);
   }
@@ -465,8 +549,14 @@ export async function metrics(
   context: string,
   signal?: AbortSignal
 ): Promise<MetricsItem[]> {
+  // A pod metrics read is namespaced like any other: a restricted account is
+  // refused it at the cluster scope. Node metrics are cluster-scoped by nature.
+  const ns = resource === 'pods' ? scopedNamespace(context) : undefined;
+  const url = ns
+    ? `/apis/metrics.k8s.io/v1beta1/namespaces/${encodeURIComponent(ns)}/${resource}`
+    : `/apis/metrics.k8s.io/v1beta1/${resource}`;
   const raw = await run(
-    ['get', '--raw', `/apis/metrics.k8s.io/v1beta1/${resource}`, '--request-timeout=8s'],
+    ['get', '--raw', url, '--request-timeout=8s'],
     context,
     10000,
     signal
@@ -497,10 +587,13 @@ export async function eventsFor(
   namespace?: string,
   signal?: AbortSignal
 ): Promise<KubeObject[]> {
+  // A cluster-scoped object's events are written into `default`, so they are
+  // searched across all namespaces — which a restricted account is refused, so
+  // the picker's namespace takes over there.
   const args = [
     'get', 'events',
     '--field-selector', `involvedObject.name=${name}`,
-    ...(namespace ? ['-n', namespace] : ['--all-namespaces'])
+    ...readScope(namespace ?? ALL_NAMESPACES, context)
   ];
   const response = await runJson<ListResponse<KubeObject>>(args, context, signal);
   return response.items ?? [];
@@ -570,7 +663,7 @@ export async function neatYaml(resource: string, name: string, context: string, 
 function runWithStdin(args: string[], input: string, timeoutMs = 30000): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      binary(), args, { timeout: timeoutMs, maxBuffer: 32 * 1024 * 1024 },
+      binary(), args, { timeout: timeoutMs, maxBuffer: MAX_BUFFER },
       (err, stdout, stderr) => {
         if (err) {
           const detail = (stderr || err.message).trim();
@@ -780,7 +873,7 @@ export function edit(resource: string, name: string, context: string, namespace?
       args,
       {
         timeout: 0,
-        maxBuffer: 32 * 1024 * 1024,
+        maxBuffer: MAX_BUFFER,
         env: {
           ...process.env,
           KUBE_EDITOR: editor,
@@ -798,4 +891,31 @@ export function edit(resource: string, name: string, context: string, namespace?
       }
     );
   });
+}
+
+/**
+ * Applies a file's manifest to its cluster. The workspace edit flow lands here;
+ * apply merges rather than replaces, so server-defaulted fields the editor
+ * shows do not wipe anything the controller manages.
+ */
+export function applyFile(file: string, context: string): Promise<string> {
+  return run(['apply', '-f', file], context, 60000);
+}
+
+/**
+ * Applies a manifest handed over as text. Written to a temp file first, because
+ * `kubectl apply -f -` would read stdin, and a pipe is one more thing to keep
+ * alive across the editor; a file is simpler. The temp file lives in the user's
+ * tmp directory and is removed as soon as kubectl exits. Only the edit flow
+ * writes it, and that flow already holds the object's YAML in memory. The
+ * manifest carries its own namespace, so none is passed on.
+ */
+export async function applyText(text: string, context: string, label: string): Promise<string> {
+  const file = path.join(os.tmpdir(), `kubi-edit-${label.replace(/[^A-Za-z0-9._-]+/g, '-')}-${process.pid}.yaml`);
+  await fs.promises.writeFile(file, text, 'utf8');
+  try {
+    return await applyFile(file, context);
+  } finally {
+    await fs.promises.rm(file, { force: true });
+  }
 }

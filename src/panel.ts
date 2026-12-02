@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import * as net from 'net';
+import * as os from 'os';
+import * as path from 'path';
 import * as vscode from 'vscode';
 import * as k from './kubectl';
 import { DashboardCache } from './cache';
@@ -510,6 +512,16 @@ export class DashboardPanel {
         if (e.affectsConfiguration('kubi.preserveCacheAfterUpdates')) {
           this.postCacheStats();
         }
+        // Turning the scope off must stop the reads following the picker now,
+        // not on the next reload; turning it on re-scopes the open tab.
+        if (e.affectsConfiguration('kubi.namespaceScope')) {
+          k.setNamespaceScope(this.contextName, this.namespace);
+          this.events.invalidate();
+          if (this.scopeSensitive(this.activeKind)) {
+            this.cancelLoad();
+            void this.load(this.activeKind);
+          }
+        }
         // Applied to open dashboards as it changes, so trying it out needs no
         // reload.
         if (e.affectsConfiguration('kubi.dragToSelect')) {
@@ -753,12 +765,29 @@ export class DashboardPanel {
       case 'cancelLoad':
         this.cancelLoad();
         break;
-      case 'setNamespace':
+      case 'setNamespace': {
         // Purely a view preference: every fetch already spans all namespaces,
         // so the webview filters the rows it holds and nothing is re-fetched.
+        // Except on a namespace-restricted account, where the pick also scopes
+        // the reads (see setNamespaceScope) — there the rows on screen must
+        // match it, so the active tab and the events cache are refetched.
+        const previous = this.namespace;
         this.namespace = message.namespace;
+        k.setNamespaceScope(this.contextName, message.namespace);
         await this.extension.workspaceState.update(this.stateKey(), message.namespace);
+        if (k.scopeEnabled() && previous !== message.namespace) {
+          this.events.invalidate();
+          if (this.scopeSensitive(this.activeKind)) {
+            // A load already running was scoped to the namespace just left,
+            // and `load` would drop this one as redundant against it.
+            // Cancelling is what makes the new scope take effect now rather
+            // than on the next poll.
+            this.cancelLoad();
+            await this.load(this.activeKind);
+          }
+        }
         break;
+      }
       case 'setRailCollapsed':
         // A layout preference rather than a per-cluster one, so it is global:
         // someone who wants the rail out of the way wants that everywhere.
@@ -925,19 +954,26 @@ export class DashboardPanel {
       rowHeight: rowHeight(),
       extension: extensionInfo(this.extension.extension)
     });
-    // The bell paints with the first frame, from whatever the store holds —
-    // the last session's issues until the first poll lands.
-    this.postNotifications();
     // A webview reload loses its state but not the kubectl processes behind it,
     // so edits in flight have to be replayed or their buttons come back enabled.
     if (this.editing.size) {
       this.post({ type: 'editing', editing: [...this.editing] });
     }
     try {
+      // Publish the namespace before the first load: on a namespace-restricted
+      // account (see setNamespaceScope) the reads follow it, and a bootstrap
+      // that fetched first would die on a cluster-scope Forbidden before the
+      // picker is on screen.
       if (!this.namespace) {
-        this.namespace = this.defaultNamespace();
+        this.namespace = await this.defaultNamespace();
       }
+      k.setNamespaceScope(this.contextName, this.namespace);
       this.post({ type: 'namespace', namespace: this.namespace });
+      // The bell paints with the first frame, from whatever the store holds —
+      // the last session's issues until the first poll lands. Posted after the
+      // namespace is known, so the snapshot is cached under the scope it was
+      // read in.
+      this.postNotifications();
       // Replay the cached picker list before any network call so the namespace
       // the user last chose is selectable straight away.
       const nsKey = DashboardCache.key(this.contextName, 'namespaces', undefined);
@@ -965,21 +1001,46 @@ export class DashboardPanel {
   }
 
   /**
-   * Opens showing every namespace. A kubeconfig context namespace is usually an
-   * artifact of the last `kubectl -n` (often `default` or `kube-system`) rather
-   * than what someone wants to see first, and starting narrowed to it makes the
-   * dashboard look empty. The picker is right there to filter it down.
+   * Opens showing every namespace, unless the account cannot read at the
+   * cluster scope and the context declares the one namespace it can.
+   *
+   * A kubeconfig context namespace is usually an artifact of the last
+   * `kubectl -n` (often `default` or `kube-system`) rather than what someone
+   * wants to see first, and starting narrowed to it makes the dashboard look
+   * empty. So it is only used when the alternative is a Forbidden on the
+   * first fetch — which is exactly the namespace-restricted account the
+   * scope exists for.
    */
-  private defaultNamespace(): string {
-    return k.ALL_NAMESPACES;
+  private async defaultNamespace(): Promise<string> {
+    const declared = this.contextInfo?.namespace;
+    if (!k.scopeEnabled() || !declared) {
+      return k.ALL_NAMESPACES;
+    }
+    return (await k.canListAllNamespaces(this.contextName)) ? k.ALL_NAMESPACES : declared;
   }
 
   /**
-   * Cache key for a kind. Payloads always span every namespace, so the selected
-   * namespace is not part of the identity — switching it reuses this entry.
+   * Whether this page's payload depends on the namespace scope. A namespaced
+   * kind's rows do; the Overview's pod counts do; the bell's issues do. A
+   * cluster-scoped kind, the CRD list and the About page do not.
+   */
+  private scopeSensitive(kindId: string): boolean {
+    return kindId === 'overview' || kindId === 'notifications' || Boolean(this.kind(kindId)?.namespaced);
+  }
+
+  /**
+   * Cache key for a kind. A payload read under a namespace scope belongs to
+   * that scope, so the scope is part of the identity: switching the picker
+   * reads a different entry instead of replaying the previous scope's rows.
+   * Kinds whose payload does not depend on it — a cluster-scoped one, the CRD
+   * list, the About page — keep one entry for every scope.
    */
   private cacheKey(kindId: string): string {
-    return DashboardCache.key(this.contextName, kindId, undefined);
+    return DashboardCache.key(
+      this.contextName,
+      kindId,
+      this.scopeSensitive(kindId) && k.scopeEnabled() ? this.namespace : undefined
+    );
   }
 
   /** Replays the last known payload for a kind so the view is never blank. */
@@ -1934,6 +1995,139 @@ export class DashboardPanel {
     this.logStream = undefined;
   }
 
+  /**
+   * Opens the object for editing. `kubectl edit` waits on its $KUBE_EDITOR, and
+   * in VS Code Server (Remote / code-server) `code --wait` never returns after
+   * the tab closes — the editor process stays attached to the window, so
+   * kubectl, and with it this promise, hang forever.
+   *
+   * There, the object is fetched, opened as an untitled YAML tab, and applied
+   * from the file on save instead; the tab's close is what ends the edit. The
+   * unchanged save-to-cancel behaviour of `kubectl edit` is kept: closing
+   * without saving applies nothing.
+   */
+  private async runEdit(
+    kind: string,
+    name: string,
+    ctx: string,
+    namespace: string | undefined,
+    label: string
+  ): Promise<string | undefined> {
+    if (this.isRemoteEditor()) {
+      return this.editInWorkspace(kind, name, ctx, namespace, label);
+    }
+    const result = await k.edit(kind, name, ctx, namespace);
+    const cancelled = editCancelled(result);
+    vscode.window.showInformationMessage(
+      cancelled ? `Kubi: ${cancelled} (${label})` : `Kubi: edited ${label}`
+    );
+    return cancelled;
+  }
+
+  /**
+   * Whether the extension host runs inside VS Code Server (Remote SSH / WSL,
+   * containers, code-server), where `code --wait` as KUBE_EDITOR never returns
+   * after the tab closes and the edit hangs. A remote host is any of those; a
+   * web UI (code-server, vscode.dev) has no local `code` CLI to launch at all.
+   */
+  private isRemoteEditor(): boolean {
+    return vscode.env.remoteName !== undefined || vscode.env.uiKind === vscode.UIKind.Web;
+  }
+
+  /**
+   * The VS Code Server path: edit without `code --wait`. Fetches the live YAML
+   * into a real file — an untitled document offers only "Save as" to the
+   * browser in code-server, so Ctrl+S there could never land — opens it beside
+   * the dashboard, and watches the tab: every save applies, a failed apply
+   * leaves the tab open so the problem can be fixed and the save repeated, and
+   * closing the tab ends the edit — the stand-in for quitting the editor.
+   * Closing without a landed apply counts as cancelled, as it does in
+   * `kubectl edit`.
+   */
+  private async editInWorkspace(
+    kind: string,
+    name: string,
+    ctx: string,
+    namespace: string | undefined,
+    label: string
+  ): Promise<string | undefined> {
+    const yaml = await k.getYaml(kind, name, ctx, namespace);
+    // A real file, not an untitled document: in code-server an untitled tab
+    // offers only "Save as" at the browser, so Ctrl+S could never land. The
+    // file lives in the extension host's tmp — the machine kubectl runs on —
+    // and is removed when the tab closes. Name follows applyText's scheme:
+    // object label, then pid, so edits of different objects never collide.
+    const file = path.join(os.tmpdir(), `kubi-edit-${label.replace(/[^A-Za-z0-9._-]+/g, '-')}-${process.pid}.yaml`);
+    await fs.promises.writeFile(file, yaml, 'utf8');
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file));
+    await vscode.window.showTextDocument(doc, { preview: false, viewColumn: vscode.ViewColumn.Beside });
+
+    return new Promise((resolve) => {
+      let done = false;
+      let applied = false;
+      let applying = false;
+      const subs: vscode.Disposable[] = [];
+      // Two end-of-edit signals, because neither is guaranteed everywhere:
+      // `onDidCloseTextDocument` may never fire for a cached file document,
+      // and the tab-group event does not exist on very old hosts. Whichever
+      // arrives first ends the edit; `done` keeps the second one quiet.
+      const finish = (cancelled: string | undefined) => {
+        if (done) {
+          return;
+        }
+        done = true;
+        subs.forEach((s) => s.dispose());
+        void fs.promises.rm(file, { force: true });
+        if (cancelled) {
+          vscode.window.showInformationMessage(`Kubi: ${cancelled} (${label})`);
+        }
+        resolve(cancelled);
+      };
+      subs.push(
+        vscode.workspace.onDidSaveTextDocument(async (d) => {
+          // `applying` also keeps a second Ctrl+S queued behind the first from
+          // racing it with two applies of the same text.
+          if (d !== doc || applying) {
+            return;
+          }
+          applying = true;
+          try {
+            await k.applyFile(file, ctx);
+            applied = true;
+            vscode.window.showInformationMessage(`Kubi: edited ${label}`);
+          } catch (err) {
+            vscode.window.showErrorMessage(
+              `Kubi: apply failed for ${label}: ${describeError(err)} — fix it and save again`
+            );
+          }
+          applying = false;
+        }),
+        vscode.workspace.onDidCloseTextDocument((d) => {
+          if (d === doc) {
+            finish(applied ? undefined : 'edit cancelled');
+          }
+        })
+      );
+      // The reliable close signal: the tab is gone from every group. Firing
+      // only on a removal keeps a moved tab from ending the edit.
+      const tabs = vscode.window.tabGroups;
+      const tabOpen = () =>
+        tabs.all.some((group) =>
+          group.tabs.some(
+            (tab) => tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === doc.uri.toString()
+          )
+        );
+      subs.push(
+        tabs.onDidChangeTabs(() => {
+          if (!tabOpen()) {
+            finish(applied ? undefined : 'edit cancelled');
+          }
+        })
+      );
+      this.disposables.push(...subs);
+    });
+  }
+
   private async runAction(message: Extract<Inbound, { type: 'action' }>): Promise<void> {
     const { action, kind, name, namespace } = message;
     const ctx = this.contextName;
@@ -1951,21 +2145,14 @@ export class DashboardPanel {
           }
           const label = namespace ? `${namespace}/${name}` : name;
           this.setEditing(key, true);
-          let cancelled: string | undefined;
           try {
-            // kubectl holds the temp file open until the tab is closed, so this
-            // awaits the user.
-            const result = await k.edit(kind, name, ctx, namespace);
-            cancelled = editCancelled(result);
-            vscode.window.showInformationMessage(
-              cancelled ? `Kubi: ${cancelled} (${label})` : `Kubi: edited ${label}`
-            );
+            const cancelled = await this.runEdit(kind, name, ctx, namespace, label);
+            // Nothing was applied on a cancel, so there is nothing to re-fetch.
+            if (!cancelled) {
+              await this.load(this.activeKind);
+            }
           } finally {
             this.setEditing(key, false);
-          }
-          // Nothing was applied on a cancel, so there is nothing to re-fetch.
-          if (!cancelled) {
-            await this.load(this.activeKind);
           }
           break;
         }

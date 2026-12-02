@@ -120,7 +120,7 @@
         "kubi.editorCommand": {
           "type": "string",
           "default": "code --wait",
-          "description": "Editor command used as KUBE_EDITOR for 'kubectl edit'. Must block until the file is closed (e.g. 'code --wait')."
+          "description": "Editor command used as KUBE_EDITOR for 'kubectl edit'. Must block until the file is closed (e.g. 'code --wait'). Ignored on VS Code Server (Remote/code-server), where edits run through the workspace instead."
         },
         "kubi.autoRefreshSeconds": {
           "type": "number",
@@ -179,6 +179,19 @@
           ],
           "default": "default",
           "description": "Height of the rows in the resource tables."
+        },
+        "kubi.namespaceScope": {
+          "type": "string",
+          "enum": [
+            "kubeconfig",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Reads follow the namespace picked in the dashboard's namespace picker instead of `--all-namespaces`. Needed on clusters whose kubeconfig may not list resources at the cluster scope.",
+            "Stock behaviour: every read is cluster-scoped (`--all-namespaces`)."
+          ],
+          "default": "kubeconfig",
+          "markdownDescription": "Whether the dashboard's namespace picker scopes the kubectl reads (default) or only filters the rows on screen. A namespace-restricted account — a ServiceAccount bound to its own namespaces — is refused cluster-scope lists, so the reads have to follow the picker there."
         },
         "kubi.tableSparklines": {
           "type": "boolean",
