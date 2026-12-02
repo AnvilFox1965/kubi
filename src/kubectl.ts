@@ -28,7 +28,7 @@ export const ALL_NAMESPACES = '__all__';
 const scopedNamespaces = new Map<string, string>();
 
 /** Whether reads follow the picker (`kubeconfig`, the default) or not (`off`). */
-function scopeEnabled(): boolean {
+export function scopeEnabled(): boolean {
   return vscode.workspace.getConfiguration('kubi').get<string>('namespaceScope') !== 'off';
 }
 
@@ -109,13 +109,16 @@ function withKubeconfig(args: string[]): string[] {
  * An optional `signal` kills the process. Dropping a promise on the floor does
  * not stop the kubectl behind it, and a cancelled refresh that leaves its
  * processes running is exactly the pile-up cancelling was meant to avoid.
+ *
+ * Nothing here rewrites the argv: a read that must follow the picker is scoped
+ * by `readScope` before it gets here, and a mutation is never re-scoped — a
+ * silent namespace rewrite must never act on the wrong object.
  */
 export function run(
   args: string[],
   context?: string,
   timeoutMs = 30000,
-  signal?: AbortSignal,
-  retried = false
+  signal?: AbortSignal
 ): Promise<string> {
   const full = withKubeconfig(context ? ['--context', context, ...args] : args);
   return new Promise((resolve, reject) => {
@@ -136,22 +139,6 @@ export function run(
             return;
           }
           const detail = (stderr || err.message).trim();
-          // A cluster-scope Forbidden on a namespaced kind means the kind was
-          // not what the caller assumed. One retry with the picker's namespace
-          // is the cheap answer; anything else keeps the original error.
-          const ns = context && !retried && !args.includes('-n')
-            ? scopedNamespace(context)
-            : undefined;
-          if (ns && /at the cluster scope/i.test(detail)) {
-            const retry = args.slice();
-            const all = retry.indexOf('--all-namespaces');
-            if (all >= 0) {
-              retry.splice(all, 1);
-            }
-            retry.splice(1, 0, '-n', ns);
-            run(retry, context, timeoutMs, signal, true).then(resolve, reject);
-            return;
-          }
           reject(new KubectlError(`kubectl ${args[0] ?? ''} failed: ${firstLine(detail)}`, detail));
           return;
         }
@@ -162,81 +149,21 @@ export function run(
 }
 
 /**
- * Rewrites a `get`'s argv so it never falls back to the cluster scope: a
- * namespaced kind asked across all namespaces — or asked with no namespace at
- * all — is read from the picker's namespace instead. Explicit choices and
- * cluster-scoped kinds are left as the caller made them; `--raw` URLs are left
- * to the caller that builds them (see `metrics`).
+ * The namespace flag for a read the caller left open. `ALL_NAMESPACES` means
+ * the caller wants a namespaced kind across the cluster, which a restricted
+ * account is refused — so the picker's namespace takes over there. A caller
+ * that passed a namespace, or none at all for a cluster-scoped kind, is left
+ * alone: the kind's own scope is the caller's to know, and it does.
  *
- * Mutated in place: `list` keeps its own reference to the array it builds.
+ * Reads only. `scopeArgs` below is the mutation side and never re-scopes.
  */
-function scopeApply(args: string[], context: string): string[] {
+function readScope(namespace: string | undefined, context: string): string[] {
+  if (namespace !== ALL_NAMESPACES) {
+    return namespace ? ['-n', namespace] : [];
+  }
   const ns = scopedNamespace(context);
-  if (!ns || args[0] !== 'get' || args.includes('--raw')) {
-    return args;
-  }
-  const hasOwn = args.includes('-n') || args.includes('--namespace');
-  if (hasOwn) {
-    return args;
-  }
-  const kinds: number[] = [];
-  for (let i = 1; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--all-namespaces' || arg === '-n' || arg === '--namespace') {
-      i++; // Skip the flag's value, which for -n is a namespace and not a kind.
-      continue;
-    }
-    if (arg.startsWith('-')) {
-      continue;
-    }
-    kinds.push(i);
-    // `get <kind> <name>`: an object read already carries the namespace the
-    // row it came from had; re-scope it and the object is not found.
-    if (kinds.length > 1) {
-      return args;
-    }
-  }
-  if (!kinds.length || !isNamespacedKind(args[kinds[0]])) {
-    return args;
-  }
-  const all = args.indexOf('--all-namespaces');
-  if (all >= 0) {
-    args.splice(all, 1);
-  }
-  // Right after the verb, i.e. exactly where kubectl accepts -n.
-  args.splice(1, 0, '-n', ns);
-  return args;
+  return ns ? ['-n', ns] : ['--all-namespaces'];
 }
-
-/**
- * Whether a kind is namespaced. The kinds Kubi builds in declare it, and a
- * custom one is named `<plural>.<version>.<group>`, whose plural is looked up
- * among the kinds already known — cluster-scoped ones stay untouched. Unknown
- * kinds are assumed namespaced, which is what a custom resource almost always
- * is; a cluster-scoped one fails the read with its own Forbidden, the same as
- * before this scoping existed.
- */
-function isNamespacedKind(kind: string): boolean {
-  const plural = kind.split('.')[0];
-  return KIND_SCOPE.get(kind) ?? KIND_SCOPE.get(plural) ?? true;
-}
-
-const KIND_SCOPE = new Map<string, boolean>([
-  ['namespaces', false], ['ns', false],
-  ['nodes', false], ['no', false],
-  ['persistentvolumes', false], ['pv', false],
-  ['storageclasses', false], ['sc', false],
-  ['clusterroles', false], ['clusterrolebindings', false],
-  ['customresourcedefinitions', false], ['crd', false], ['crds', false],
-  ['ingressclasses', false], ['priorityclasses', false], ['runtimeclasses', false],
-  ['apiservices', false], ['csidrivers', false], ['csinodes', false],
-  ['volumeattachments', false], ['componentstatuses', false],
-  ['mutatingwebhookconfigurations', false], ['validatingwebhookconfigurations', false],
-  ['certificatesigningrequests', false], ['csr', false],
-  ['subjectaccessreviews', false], ['tokenreviews', false],
-  ['selfsubjectaccessreviews', false], ['selfsubjectrulesreviews', false],
-  ['flowschemas', false], ['prioritylevelconfigurations', false]
-]);
 
 async function runJson<T>(args: string[], context?: string, signal?: AbortSignal): Promise<T> {
   return JSON.parse(await run([...args, '-o', 'json'], context, undefined, signal)) as T;
@@ -438,18 +365,7 @@ export async function list(
   signal?: AbortSignal,
   selector?: string
 ): Promise<KubeObject[]> {
-  const args = ['get', resource];
-  if (namespace === ALL_NAMESPACES) {
-    args.push('--all-namespaces');
-  } else if (namespace) {
-    args.push('-n', namespace);
-  }
-  // The picker's namespace takes over where the caller left the scope open —
-  // an explicit namespace is the caller's choice and stays. Before the
-  // selector is added: its value is not a flag and would read as a kind.
-  if (!namespace || namespace === ALL_NAMESPACES) {
-    scopeApply(args, context);
-  }
+  const args = ['get', resource, ...readScope(namespace, context)];
   if (selector) {
     args.push('-l', selector);
   }
@@ -642,10 +558,13 @@ export async function eventsFor(
   namespace?: string,
   signal?: AbortSignal
 ): Promise<KubeObject[]> {
+  // A cluster-scoped object's events are written into `default`, so they are
+  // searched across all namespaces — which a restricted account is refused, so
+  // the picker's namespace takes over there.
   const args = [
     'get', 'events',
     '--field-selector', `involvedObject.name=${name}`,
-    ...(namespace ? ['-n', namespace] : ['--all-namespaces'])
+    ...readScope(namespace ?? ALL_NAMESPACES, context)
   ];
   const response = await runJson<ListResponse<KubeObject>>(args, context, signal);
   return response.items ?? [];

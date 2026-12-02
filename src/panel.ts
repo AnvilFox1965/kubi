@@ -510,6 +510,15 @@ export class DashboardPanel {
         if (e.affectsConfiguration('kubi.preserveCacheAfterUpdates')) {
           this.postCacheStats();
         }
+        // Turning the scope off must stop the reads following the picker now,
+        // not on the next reload; turning it on re-scopes the open tab.
+        if (e.affectsConfiguration('kubi.namespaceScope')) {
+          k.setNamespaceScope(this.contextName, this.namespace);
+          this.cache.clearContext(this.contextName);
+          this.events.invalidate();
+          this.cancelLoad();
+          void this.load(this.activeKind);
+        }
         // Applied to open dashboards as it changes, so trying it out needs no
         // reload.
         if (e.affectsConfiguration('kubi.dragToSelect')) {
@@ -753,19 +762,28 @@ export class DashboardPanel {
       case 'cancelLoad':
         this.cancelLoad();
         break;
-      case 'setNamespace':
+      case 'setNamespace': {
         // Purely a view preference: every fetch already spans all namespaces,
         // so the webview filters the rows it holds and nothing is re-fetched.
         // Except on a namespace-restricted account, where the pick also scopes
         // the reads (see setNamespaceScope) — there the rows on screen must
         // match it, so the active tab and the events cache are refetched.
+        const previous = this.namespace;
         this.namespace = message.namespace;
         k.setNamespaceScope(this.contextName, message.namespace);
         await this.extension.workspaceState.update(this.stateKey(), message.namespace);
-        this.cache.clearContext(this.contextName);
-        this.events.invalidate();
-        await this.load(this.activeKind);
+        if (k.scopeEnabled() && previous !== message.namespace) {
+          this.cache.clearContext(this.contextName);
+          this.events.invalidate();
+          // A load already running was scoped to the namespace just left, and
+          // `load` would drop this one as redundant against it. Cancelling is
+          // what makes the new scope take effect now rather than on the next
+          // poll.
+          this.cancelLoad();
+          await this.load(this.activeKind);
+        }
         break;
+      }
       case 'setRailCollapsed':
         // A layout preference rather than a per-cluster one, so it is global:
         // someone who wants the rail out of the way wants that everywhere.
@@ -977,18 +995,21 @@ export class DashboardPanel {
   }
 
   /**
-   * Opens showing every namespace. A kubeconfig context namespace is usually an
-   * artifact of the last `kubectl -n` (often `default` or `kube-system`) rather
-   * than what someone wants to see first, and starting narrowed to it makes the
-   * dashboard look empty. The picker is right there to filter it down.
+   * Opens showing every namespace, unless the context declares one and
+   * `kubi.namespaceScope` is on.
    *
-   * A context whose kubeconfig declares a namespace opens scoped to it instead:
-   * that is the one namespace a ServiceAccount-restricted account is guaranteed
-   * to read, and an unrestricted first view would die on a cluster-scope
-   * Forbidden before anything is on screen. Wide contexts are unaffected.
+   * A kubeconfig context namespace is usually an artifact of the last
+   * `kubectl -n` (often `default` or `kube-system`) rather than what someone
+   * wants to see first, and starting narrowed to it makes the dashboard look
+   * empty. The picker is right there to filter it down.
+   *
+   * With the scope on it is not just a filter, though: it is the one namespace
+   * a ServiceAccount-restricted account is guaranteed to read, and an
+   * unrestricted first view would die on a cluster-scope Forbidden before
+   * anything is on screen. So there the declared namespace is the right start.
    */
   private defaultNamespace(): string {
-    return this.contextInfo?.namespace || k.ALL_NAMESPACES;
+    return (k.scopeEnabled() && this.contextInfo?.namespace) || k.ALL_NAMESPACES;
   }
 
   /**

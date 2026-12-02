@@ -134,6 +134,9 @@ class ContextEvents {
         clearInterval(this.timer);
         this.timer = undefined;
         this.abort.abort();
+        // The aborted fetch never settles into a usable result, and holding it
+        // would have the next dashboard's first poll join a dead promise.
+        this.inFlight = undefined;
       }
     });
   }
@@ -163,24 +166,40 @@ class ContextEvents {
    * shared, and one dashboard moving on is no reason to cancel it for the
    * others.
    */
-  /**
-   * Drops the freshness so the next refresh really fetches. Called when the
-   * namespace scope changes: the issues held were read across the previous
-   * scope, and a cached "quiet" would hide what the new one reveals.
-   */
-  invalidate(): void {
-    this.fetchedAt = 0;
-  }
-
   refresh(): Promise<void> {
     if (Date.now() - this.fetchedAt < FRESH_MS) {
       return Promise.resolve();
     }
-    return (this.inFlight ??= k.list('events', this.context, k.ALL_NAMESPACES, this.abort.signal)
+    if (this.inFlight) {
+      return this.inFlight;
+    }
+    const run = k.list('events', this.context, k.ALL_NAMESPACES, this.abort.signal)
       .then((items) => this.ingest(items))
       .finally(() => {
-        this.inFlight = undefined;
-      }));
+        // Only if this is still the current fetch: `invalidate` drops it, and
+        // the one that replaced it must not be cleared by this one's end.
+        if (this.inFlight === run) {
+          this.inFlight = undefined;
+        }
+      });
+    this.inFlight = run;
+    return run;
+  }
+
+  /**
+   * Drops the freshness so the next refresh really fetches. Called when the
+   * namespace scope changes: the issues held were read across the previous
+   * scope, and a cached "quiet" would hide what the new one reveals.
+   *
+   * A fetch already under way is killed rather than left to land: it was
+   * scoped to the namespace the user just left, and its `ingest` would stamp
+   * the freshness again, hiding the new scope's issues for a whole poll.
+   */
+  invalidate(): void {
+    this.fetchedAt = 0;
+    this.inFlight = undefined;
+    this.abort.abort();
+    this.abort = new AbortController();
   }
 
   /**

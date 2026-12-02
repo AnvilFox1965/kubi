@@ -402,6 +402,7 @@ them in the dashboard itself, as described under
 | --- | --- | --- |
 | `kubi.kubeconfigPath` | *(empty)* | Kubeconfig to use instead of the default. Empty means `$KUBECONFIG`, or `~/.kube/config` when that is unset. Accepts `~` and a `:`-joined list, like `$KUBECONFIG` itself. |
 | `kubi.kubectlPath` | `kubectl` | Path to the kubectl binary. |
+| `kubi.namespaceScope` | `kubeconfig` | Whether the namespace picker scopes the kubectl reads (`kubeconfig`) or only filters the rows on screen (`off`). Needed on a cluster whose kubeconfig may not list resources at the cluster scope, such as a ServiceAccount bound to its own namespaces. |
 | `kubi.editorCommand` | `code --wait` | Editor used as `KUBE_EDITOR` for `kubectl edit`. Must block until the file is closed. |
 
 ## Roadmap
