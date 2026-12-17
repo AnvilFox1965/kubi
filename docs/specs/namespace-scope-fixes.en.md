@@ -9,8 +9,9 @@ adds relative to `main`**, in three parts:
 2. **Part II** — four fixes (findings 11–14) from the review comparing the `namespace-scope`
    and `namespace-scope-pt` branches. They do not change the scope mechanism itself, only its
    edges.
-3. **Part III** — two fixes outside the original review: fix A — `kubectl edit` hanging on
-   VS Code Server, fix B — output buffer overflow on cluster-wide lists.
+3. **Part III** — three fixes outside the original review: fix A — `kubectl edit` hanging on
+   VS Code Server, fix B — output buffer overflow on cluster-wide lists, fix C — editing a
+   Secret key's value from the drawer.
 
 ---
 
@@ -691,6 +692,107 @@ still fails with the same error, but deliberately.
 
 ---
 
+## Fix C. Editing a Secret key's value from the drawer
+
+### Where
+
+The drawer's key flow: the keys on a Secret row are built by the drawer render at
+[`media/dashboard.js:6570`](media/dashboard.js:6570), the store of keys being edited is
+[`secretEdits`](media/dashboard.js:331), the box style — [`.secret-edit`](media/dashboard.css:2801).
+Keeping an open box alive across a repaint — [`renderContentOnly()`](media/dashboard.js:2545),
+the Save/Cancel buttons — [`media/dashboard.js:6590`](media/dashboard.js:6590). The save-reply
+handling — [`media/dashboard.js:8421`](media/dashboard.js:8421). The panel handler —
+[`secretSave()`](src/panel.ts:2797), the kubectl call —
+[`patchSecretKeyValue()`](src/kubectl.ts:631).
+
+Before the fix the Secret drawer was read-only: a key had only Reveal and Copy. Changing a
+value meant `kubectl edit`/`kubectl patch` in a terminal — or editing the whole manifest,
+where it is easy to touch the wrong key.
+
+### Problem
+
+There was no path for editing a Secret's value from the dashboard: Reveal shows the value,
+Copy puts it on the clipboard, but no UI element could write a value back to the cluster. The
+safe scaffolding already existed: the value is fetched one key per request
+([`secretKeyValue()`](src/kubectl.ts:617)) and never reaches the table, and the mutation
+(the namespace is passed explicitly through `scopeArgs`, never rewritten by the scope)
+follows the Part I rule that "mutations are never rewritten".
+
+Failure scenario: replace an expired token in one key of a five-key Secret. `kubectl edit
+secret` means walking the whole manifest: one can change the wrong key, drop another key
+with a typo, or get an apply refusal over fields unrelated to the change.
+
+### Fix
+
+An **Edit** button on each already revealed key opens a textarea with the decoded value;
+**Save** encodes it to base64 on the panel side ([`src/panel.ts:2801`](src/panel.ts:2801))
+and applies a single strategic-merge patch — `kubectl patch secret <name> -p
+'{"data":{"<key>":"…"}}'` ([`patchSecretKeyValue()`](src/kubectl.ts:631), 60 s timeout). The
+patch touches exactly one key and leaves the rest of the Secret alone — unlike editing the
+manifest whole.
+
+Details:
+
+- **Editing requires Reveal.** The button appears only on a key whose value is already
+  shown (`shown && entry.text !== undefined`). Binary values (those carrying `binary` but
+  no `text`) are not editable: round-tripping base64-looking text through a textarea would
+  produce an invalid result.
+- **The text survives a repaint.** Polls and tab switches rebuild the DOM;
+  [`secretEdits`](media/dashboard.js:331) holds the textarea element itself and the render
+  puts it back. [`renderContentOnly()`](media/dashboard.js:2545) additionally records focus
+  and caret position before replacing the DOM and restores them after — typing is not
+  interrupted by a background poll.
+- **The save reply updates the value in place.** Previously a `secretValue` reply was
+  handled only when the value was not shown; the [`else if (entry)`](media/dashboard.js:8421)
+  branch now refreshes an already shown value, keeping its auto-mask timer. After a
+  successful save the user immediately sees in the drawer what landed in the cluster.
+- **Errors go to the drawer.** A refused patch (an RBAC deny, an Immutable Secret) arrives
+  as a `secretValue` reply with `error` and is drawn red where the value sits — the same
+  path as Reveal errors. No toast needed.
+- **One key, one entry.** Hiding the key (Hide) or closing the drawer also discards the
+  open box ([`media/dashboard.js:322`](media/dashboard.js:322)); unfinished typing is lost,
+  exactly like leaving `kubectl edit` without saving.
+- **A mutation, not a read.** `patchSecretKeyValue` takes the namespace explicitly through
+  `scopeArgs`, like every mutation — the picker's scope does not affect it.
+
+### Files
+
+- [`src/kubectl.ts`](src/kubectl.ts:631) — the new `patchSecretKeyValue()` export.
+- [`src/panel.ts`](src/panel.ts:2797) — the `secretSave` type in `Inbound`, the case in
+  `onMessage`, the `secretSave()` handler.
+- [`media/dashboard.js`](media/dashboard.js:6570) — `secretEdits`, Edit/Cancel/Save buttons,
+  repaint survival, the post-save refresh branch.
+- [`media/dashboard.css`](media/dashboard.css:2801) — the `.secret-edit` style.
+- [`CHANGELOG.md`](CHANGELOG.md) — an entry under `[Unreleased] / Added`.
+
+### Risk
+
+- The third mutation from the drawer (after delete/scale) — but the first that changes an
+  object's content piecewise. The patch is atomic at the API level; there is no partially
+  applied state.
+- The edited key's value lives in the DOM textarea while the box is open — longer than with
+  an ordinary Reveal (where the value hides on a timer). The shown value's auto-mask timer
+  keeps running on its own schedule meanwhile.
+- An edit conflict (the Secret changed in the cluster between Reveal and Save) is not
+  detected: last save wins, as in `kubectl edit`. In practice a one-key patch narrows the
+  conflict window to the contents of a single key.
+- Base64 encoding happens on the panel side; the decoded text travels between webview and
+  panel in the clear. The same trust level the existing Reveal already had.
+
+### Verification
+
+1. Secrets → a row with several keys → Reveal a key → the **Edit** button → change the text
+   → **Save** → a `Kubi: saved <key>` status-bar toast, the drawer's value refreshed.
+2. Same: Hide before saving → the box closed, the text lost, the cluster untouched.
+3. Same: edit on a restricted account without `patch secrets` permission → the apply error
+   is drawn red where the value sits, the box stays open for a retry.
+4. While typing, wait for a background table poll → focus and caret in the textarea are
+   kept, the typed text is intact.
+5. A binary Secret (a certificate): the key has Copy base64, no Edit button.
+6. An immutable Secret → Save reports the API error, the value unchanged.
+
+---
+
 # Work order (completed)
 
 1. **Part I** — the scope mechanism: the setting, the registry, `readScope`, three
@@ -711,6 +813,11 @@ still fails with the same error, but deliberately.
    call), then documentation.
 6. **Fix B** — one constant and three replacements in [`src/kubectl.ts:132`](src/kubectl.ts:132),
    a changelog entry.
+7. **Fix C** — [`src/kubectl.ts`](src/kubectl.ts:631) (`patchSecretKeyValue`), then
+   [`src/panel.ts`](src/panel.ts:2797) (the type, the case, the handler), then the webview
+   ([`media/dashboard.js`](media/dashboard.js:6570), [`media/dashboard.css`](media/dashboard.css:2801)).
+   Added last, because it builds only on the drawer's existing reads and crosses nothing in
+   fixes A–B.
 
 After all fixes: `npm run compile`, then `npm run package`.
 
