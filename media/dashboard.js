@@ -319,7 +319,16 @@
     const entry = secretValues.get(key);
     if (entry) clearTimeout(entry.timer);
     secretValues.delete(key);
+    secretEdits.delete(key);
   }
+
+  /**
+   * Keys with an open edit box, holding the textarea itself so the text typed
+   * survives a redraw. A key here while its value is not revealed is stale and
+   * ignored by the renderer.
+   * @type {Map<string, HTMLTextAreaElement>}
+   */
+  const secretEdits = new Map();
 
   function requestSecretValue(row, key, mode) {
     if (mode === 'reveal') {
@@ -2532,6 +2541,12 @@
     const scroll = old.scrollTop;
     const scrollX = old.scrollLeft;
     const detail = captureDetailScroll();
+    // An open secret edit box keeps its text, but detaching it for the rebuild
+    // drops focus mid-typing; record where it was and put both back after.
+    const box = document.activeElement instanceof HTMLTextAreaElement
+      && document.activeElement.classList.contains('secret-edit')
+      ? document.activeElement : null;
+    const caret = box ? { start: box.selectionStart, end: box.selectionEnd } : null;
     const next = renderContent();
     old.replaceWith(next);
     layoutTable();
@@ -2539,6 +2554,10 @@
     next.scrollLeft = scrollX;
     restoreDetailScroll(detail);
     settleLogScroll();
+    if (box && box.isConnected) {
+      box.focus();
+      box.setSelectionRange(caret.start, caret.end);
+    }
     // The action bar is a sibling of the content, not part of it, but it
     // reports on the same rows — so it is refreshed in step. Ticking a row goes
     // through here, and the count would otherwise go stale.
@@ -6548,6 +6567,14 @@
           : entry.error ? entry.error
           : entry.binary !== undefined ? `<binary, ${entry.binary} byte${entry.binary === 1 ? '' : 's'}>`
           : entry.text;
+        const editing = Boolean(secretEdits.get(key)) && shown;
+        const save = () => {
+          const textarea = secretEdits.get(key);
+          if (!textarea) return;
+          post({ type: 'secretSave', name: row.name, namespace: row.namespace, key, text: textarea.value });
+          secretEdits.delete(key);
+          renderContentOnly();
+        };
         return el('div', { class: 'secret-key' },
           el('div', { class: 'secret-head' },
             el('span', { class: 'secret-name', text: key, title: key }),
@@ -6560,6 +6587,25 @@
                 },
                 title: shown ? 'Mask the value again' : 'Fetch and show this value'
               }, shown ? 'Hide' : 'Reveal'),
+              shown && entry.text !== undefined ? el('button', {
+                onclick: () => {
+                  if (editing) secretEdits.delete(key);
+                  else {
+                    const box = document.createElement('textarea');
+                    box.className = 'secret-edit';
+                    box.value = entry.text;
+                    // Sized to the content, up to 20 lines; longer values scroll.
+                    box.rows = Math.min(20, entry.text.split('\n').length + 1);
+                    secretEdits.set(key, box);
+                  }
+                  renderContentOnly();
+                },
+                title: editing ? 'Discard the changes' : 'Edit the decoded value'
+              }, editing ? 'Cancel' : 'Edit') : null,
+              editing ? el('button', {
+                onclick: save,
+                title: 'Encode to base64 and save to the cluster'
+              }, 'Save') : null,
               el('button', {
                 onclick: () => requestSecretValue(row, key, 'copy'),
                 title: entry && entry.binary !== undefined
@@ -6568,7 +6614,9 @@
               }, entry && entry.binary !== undefined ? 'Copy base64' : 'Copy')
             )
           ),
-          el('pre', { class: 'secret-value' + (entry && entry.error ? ' error' : '') + (!entry ? ' masked' : ''), text: value })
+          editing
+            ? secretEdits.get(key)
+            : el('pre', { class: 'secret-value' + (entry && entry.error ? ' error' : '') + (!entry ? ' masked' : ''), text: value })
         );
       })
     );
@@ -8368,6 +8416,12 @@
               hideSecretValue(message.key);
               renderContentOnly();
             }, SECRET_REVEAL_MS)
+          });
+        } else if (entry) {
+          // A save reply: the value is already revealed, refresh it in place.
+          secretValues.set(message.key, {
+            ...(message.binary !== undefined ? { binary: message.binary } : { text: message.text }),
+            timer: entry.timer
           });
         }
         renderContentOnly();

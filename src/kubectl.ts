@@ -623,6 +623,25 @@ export function secretKeyValue(name: string, key: string, context: string, names
   return run(['get', 'secret', name, ...scopeArgs(namespace), '-o', `jsonpath={.data.${key.replace(/\./g, '\\.')}}`], context);
 }
 
+/**
+ * Sets one key of a Secret, given base64 already encoded by the caller. A
+ * strategic-merge patch touches only this key; a refused patch (an RBAC deny,
+ * an Immutable Secret) surfaces as the run's error.
+ */
+export function patchSecretKeyValue(
+  name: string,
+  key: string,
+  encoded: string,
+  context: string,
+  namespace?: string
+): Promise<string> {
+  return run(
+    ['patch', 'secret', name, ...scopeArgs(namespace), '-p', JSON.stringify({ data: { [key]: encoded } })],
+    context,
+    60000
+  );
+}
+
 export function getYaml(resource: string, name: string, context: string, namespace?: string): Promise<string> {
   return run(['get', resource, name, ...scopeArgs(namespace), '-o', 'yaml'], context);
 }

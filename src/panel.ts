@@ -188,6 +188,11 @@ type Inbound =
     }
   /** One Secret key, decoded on demand: shown in the drawer, or copied unseen. */
   | { type: 'secretValue'; mode: 'reveal' | 'copy'; name: string; namespace: string; key: string }
+  /**
+   * A Secret key edited in the drawer: `text` is the decoded value the user
+   * wrote, base64-encoded here before it reaches the cluster.
+   */
+  | { type: 'secretSave'; name: string; namespace: string; key: string; text: string }
   /** The bell, a toast or the Overview marked these issues read. */
   | { type: 'markEventsRead'; keys: string[] }
   | { type: 'markAllEventsRead' }
@@ -873,6 +878,9 @@ export class DashboardPanel {
         break;
       case 'secretValue':
         await this.secretValue(message);
+        break;
+      case 'secretSave':
+        await this.secretSave(message);
         break;
       case 'markEventsRead':
         this.events.markRead(message.keys);
@@ -2785,6 +2793,20 @@ export class DashboardPanel {
    * never sent as text: Reveal reports only its size, and Copy puts the base64
    * form on the clipboard instead.
    */
+  /** Saves an edited Secret key: encodes to base64 and patches the one key. */
+  private async secretSave(message: Extract<Inbound, { type: 'secretSave' }>): Promise<void> {
+    const { name, namespace, key } = message;
+    const reply = { type: 'secretValue', name, namespace, key };
+    try {
+      const encoded = Buffer.from(message.text, 'utf-8').toString('base64');
+      await k.patchSecretKeyValue(name, key, encoded, this.contextName, namespace);
+      vscode.window.setStatusBarMessage(`Kubi: saved ${key}`, 3000);
+      this.post({ ...reply, text: message.text });
+    } catch (err) {
+      this.post({ ...reply, error: describeError(err) });
+    }
+  }
+
   private async secretValue(message: Extract<Inbound, { type: 'secretValue' }>): Promise<void> {
     const { mode, name, namespace, key } = message;
     const reply = { type: 'secretValue', name, namespace, key };

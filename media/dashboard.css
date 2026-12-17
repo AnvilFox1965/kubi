@@ -2798,6 +2798,23 @@ body.rail-collapsed .rail-group:hover { background: var(--vscode-list-hoverBackg
 }
 .secret-value.masked { color: var(--muted); user-select: none; }
 .secret-value.error { color: var(--vscode-errorForeground, var(--bad)); }
+.secret-edit {
+  display: block;
+  margin: 4px 0 0;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 60px;
+  max-height: 460px;
+  padding: 4px 8px;
+  border: 1px solid var(--vscode-input-border, rgba(128,128,128,0.4));
+  border-radius: 3px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.85em;
+  resize: vertical;
+}
+.secret-edit:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 
 
 /* ---------- event notifications ---------- */
